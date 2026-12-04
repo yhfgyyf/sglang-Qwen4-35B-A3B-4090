@@ -7,20 +7,20 @@
 
 **English** | **[中文](README_zh.md)**
 
-Extreme-performance fork of [**SGLang**](https://github.com/sgl-project/sglang) (day-0 Qwen4 commit `b69214f35`) built for serving **`Qwen4-35B-A3B-FP8`** (text + FP8 multimodal vision) on a **single RTX 4090 48GB (`sm_89`)** with full 256-expert GPU residency, custom SM89 CUDA kernels, **DFlash2-FP8** speculative decoding, and native **NVFP4 dual-tier KV cache (`1.84M` total context)**.
+Extreme-performance fork of [**SGLang**](https://github.com/sgl-project/sglang) (day-0 Qwen4 commit `b69214f35`) built for serving **`Qwen4-35B-A3B-FP8`** (text + native BF16 multimodal vision, **zero online target-weight quantization**) on a **single RTX 4090 48GB (`sm_89`)** with full 256-expert GPU residency, custom SM89 CUDA kernels, **DFlash2-FP8** speculative decoding, and native **NVFP4 dual-tier KV cache (`1.53M` total context)**.
 
 ---
 
-## Measured Performance (Single RTX 4090 48GB, Real 20K–29K Prompts)
+## Measured Performance (Single RTX 4090 48GB, Native Checkpoint Weights)
 
-| Workload | Baseline SGLang | **This Repo (P7-Turbo)** | Speedup |
+| Workload | Baseline SGLang | **This Repo (Native Weights)** | Speedup |
 |---|---:|---:|---:|
-| **Single-Conc Prefill** (20.5K–28.8K in) | `1,950 tok/s` | **`20,084 tok/s`** (27K TTFT `1.34 s`) | **10.3×** |
-| **Single-Conc Decode (B=1)** | `33.5 tok/s` | **`257.8 tok/s` avg** (`435.9 tok/s` peak, `10.85 ms/step`) | **7.7×** |
-| **10-Conc Sustained Decode (B=10)** | `~123 tok/s` | **`873.5–957.4 tok/s`** (`33.95 ms/step`) | **7.1–7.8×** |
-| **Total KV Cache Context** | `1.05M` (with expert swapping) | **`1,841,408 tokens`** (`792K` hot GPU NVFP4 + `1.05M` lazy-pinned host UVA, `0 B` pinned at boot; verified **10×108K = 1.08M** active) | **Zero swap** |
+| **Single-Conc Prefill** (long prompt) | `1,950 tok/s` | **`18,000+ tok/s`** (`39.7K` TTFT `2.21 s`; `20,084 tok/s` with optional online dense FP8) | **9.2–10.3×** |
+| **Single-Conc Decode (B=1)** | `33.5 tok/s` | **`389.6 tok/s`** (`~380 tok/s` on real 12K DSH responses) | **~11.6×** |
+| **10-Conc Sustained Decode (B=10)** | `~123 tok/s` | **`860–1,571 tok/s`** (`34.9 ms/step` full CUDA Graph) | **7.0–12.8×** |
+| **Total KV Cache Context** | `1.05M` (with expert swapping) | **`1,528,192 tokens`** (`480K` hot GPU NVFP4 + `1.05M` lazy-pinned host UVA, `0 B` pinned at boot) | **Zero swap** |
 
-Key optimizations: zero `paged_experts` PCIe swapping (all 256 experts on GPU), Decode/Verify/Draft full CUDA Graphs, custom SM89 kernels (`dense_decode_tc_pc` 87–94% HBM, `moe_decode_v5` 91% HBM, `qsa_decode_nvfp4_tc_split` 5.5× at B=10, `dflash_draft_splitkv_bf16` 9.4× at B=1, 512-CTA 4-branch `hc_mix_fp8_v4`, fused `silu_mul_quant_fp8_g128` 94.7% HBM), FP8 online dense/visual/HC/LM-head quantization, and `DFlashDraftKVRing`.
+Key optimizations: zero `paged_experts` PCIe swapping (all 256 experts on GPU), 100% untouched checkpoint weights (no startup quantization of dense/visual/HC/`lm_head`), Decode/Verify/Draft full CUDA Graphs, custom SM89 kernels (`moe_decode_v5` BF16+FP32-accum, `qsa_decode_nvfp4_tc_split`, `dflash_draft_splitkv_bf16`, `bf16_gemv_small_mn`, fused `silu_mul_quant_fp8_g128`), and `DFlashDraftKVRing`.
 
 ---
 

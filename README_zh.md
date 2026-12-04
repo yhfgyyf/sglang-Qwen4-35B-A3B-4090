@@ -7,20 +7,20 @@
 
 **[English](README.md)** | **中文**
 
-基于 [**SGLang**](https://github.com/sgl-project/sglang)（Qwen4 day-0 commit `b69214f35`）深度定制的单卡 **RTX 4090 48GB (`sm_89`)** 极限推理分支，面向 **`Qwen4-35B-A3B-FP8`**（支持纯文本 + FP8 视觉多模态）：256 专家全驻留 GPU、全链路定制 SM89 CUDA 算子、**DFlash2-FP8** 投机解码与原生 **NVFP4 双层 KV Cache（总容量 `1.84M` tokens）**。
+基于 [**SGLang**](https://github.com/sgl-project/sglang)（Qwen4 day-0 commit `b69214f35`）深度定制的单卡 **RTX 4090 48GB (`sm_89`)** 极限推理分支，面向 **`Qwen4-35B-A3B-FP8`**（纯文本 + 原生 BF16 视觉多模态，**不对主模型本身权重做任何在线量化**）：256 专家全驻留 GPU、定制 SM89 CUDA 算子、**DFlash2-FP8** 投机解码与原生 **NVFP4 双层 KV Cache（总容量 `1.53M` tokens）**。
 
 ---
 
-## 实测性能（单卡 RTX 4090 48GB，真实 20K–29K 长对话）
+## 实测性能（单卡 RTX 4090 48GB，主模型原版权重无损加载）
 
-| 测试场景 | 基线 SGLang | **本项目 (P7-Turbo)** | 提速 |
+| 测试场景 | 基线 SGLang | **本项目（原版权重）** | 提速 |
 |---|---:|---:|---:|
-| **单并发 Prefill**（20.5K–28.8K 输入） | `1,950 tok/s` | **`20,084 tok/s`**（27K TTFT `1.34 s`） | **10.3×** |
-| **单并发 Decode (B=1)** | `33.5 tok/s` | **平均 `257.8 tok/s`**（峰值 **`435.9 tok/s`**，`10.85 ms/步`） | **7.7×** |
-| **10 并发稳态 Decode (B=10)** | `~123 tok/s` | **`873.5–957.4 tok/s`**（`33.95 ms/步`） | **7.1–7.8×** |
-| **KV Cache 总上下文容量** | `1.05M`（伴随专家换页） | **`1,841,408 tokens`**（GPU 热 NVFP4 `792K` + 惰性 Host UVA `1.05M`，开机 `0 B` 锁页；实测 **10×108K = 1.08M** 同时在途零 OOM） | **零换页** |
+| **单并发 Prefill**（长上下文） | `1,950 tok/s` | **`18,000+ tok/s`**（39.7K TTFT `2.21 s`） | **9.2×+** |
+| **单并发 Decode (B=1)** | `33.5 tok/s` | **`389.6 tok/s`**（真实 12K DSH 对话 `~380 tok/s`） | **~11.6×** |
+| **10 并发稳态 Decode (B=10)** | `~123 tok/s` | **`860–1,571 tok/s`**（`34.9 ms/步`，全量 CUDA Graph） | **7.0–12.8×** |
+| **KV Cache 总上下文容量** | `1.05M`（伴随专家换页） | **`1,528,192 tokens`**（GPU 热 NVFP4 `480K` + 惰性 Host UVA `1.05M`，开机 `0 B` 锁页） | **零换页** |
 
-核心优化：消除 `paged_experts` PCIe 换页（256 专家全 GPU 常驻）、Decode/Verify/Draft 全链路 CUDA Graph、定制 SM89 内核（`dense_decode_tc_pc` 87–94% HBM、`moe_decode_v5` 91% HBM、`qsa_decode_nvfp4_tc_split` B=10 快 5.5×、`dflash_draft_splitkv_bf16` B=1 快 9.4×、512-CTA 4 分支并行 `hc_mix_fp8_v4`、融合 `silu_mul_quant_fp8_g128` 94.7% HBM）、在线 FP8 稠密/视觉/HC/LM Head 量化及 `DFlashDraftKVRing`。
+核心优化：消除 `paged_experts` PCIe 换页（256 专家全 GPU 常驻）、不量化主模型任何原始权重（dense/visual/HC/`lm_head` 全保持原版 BF16）、Decode/Verify/Draft 全链路 CUDA Graph、定制 SM89 内核（`moe_decode_v5` BF16+FP32 累加、`qsa_decode_nvfp4_tc_split`、`dflash_draft_splitkv_bf16`、`bf16_gemv_small_mn`、融合 `silu_mul_quant_fp8_g128`）及 `DFlashDraftKVRing`。
 
 ---
 

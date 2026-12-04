@@ -135,7 +135,7 @@ def main() -> int:
         f"wall={time.perf_counter() - t0:.2f}s  Pure_B10_Decode={pure_toks / win:.1f} tok/s"
     )
 
-    print("\n=== 3. Multimodal Vision FP8 Check ===")
+    print("\n=== 3. Multimodal Vision Check ===")
     img_b64 = _make_red_blue_png_b64()
     mm_payload = {
         "model": args.model,
