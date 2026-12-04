@@ -121,6 +121,32 @@ __device__ __forceinline__ float dot16_f2_bf16(const float2 wf[8], const uint4& 
     }
     return s0 + s1;
 }
+__device__ __forceinline__ void dot8_fp8_bf16(
+    uint32_t w0, uint32_t w1, const uint4& x, float& s0, float& s1
+) {
+    const uint32_t wu[2] = {w0, w1};
+    const __nv_bfloat162* bx = reinterpret_cast<const __nv_bfloat162*>(&x);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        float2 fx_lo = __bfloat1622float2(bx[i * 2]);
+        float2 fx_hi = __bfloat1622float2(bx[i * 2 + 1]);
+        __nv_fp8x2_e4m3 p0, p1;
+        p0.__x = static_cast<uint16_t>(wu[i] & 0xFFFFu);
+        p1.__x = static_cast<uint16_t>(wu[i] >> 16);
+        float2 f0 = static_cast<float2>(p0);
+        float2 f1 = static_cast<float2>(p1);
+        s0 = fmaf(f0.x, fx_lo.x, fmaf(f1.x, fx_hi.x, s0));
+        s1 = fmaf(f0.y, fx_lo.y, fmaf(f1.y, fx_hi.y, s1));
+    }
+}
+__device__ __forceinline__ float dot16_fp8_stream_bf16(
+    const uint4& w, const __nv_bfloat16* p
+) {
+    float s0 = 0.0f, s1 = 0.0f;
+    dot8_fp8_bf16(w.x, w.y, __ldg(reinterpret_cast<const uint4*>(p)), s0, s1);
+    dot8_fp8_bf16(w.z, w.w, __ldg(reinterpret_cast<const uint4*>(p + 8)), s0, s1);
+    return s0 + s1;
+}
 __device__ __forceinline__ float dot16_fp8_f2(const uint4& w16, const float2 fx[8]) {
     uint32_t u[4] = {w16.x, w16.y, w16.z, w16.w};
     float s0 = 0.0f, s1 = 0.0f;
@@ -773,7 +799,7 @@ sm89_moe_bucket_and_cvt_v5_kernel(
     }
 }
 
-// Software-pipelined w13 (BF16 X + BF16 Mid + FP32 FMA -> ZERO FP16 overflow!)
+// Software-pipelined w13: Sequential Gate-then-Up register reuse (100% FP32 FMA, 0-SPILL SASS!)
 __global__ void __launch_bounds__(128, 6)
 sm89_moe_gemv_w13_v5_kernel(
     const __nv_bfloat16* __restrict__ X_bf16,
@@ -794,95 +820,86 @@ sm89_moe_gemv_w13_v5_kernel(
     int lane = threadIdx.x & 31;
     int ch_base = (blockIdx.x * 4 + warp_id) * 2;
     int G = H >> 7, NB_I = I >> 7;
+    int lane16 = lane * 16;
 
     for (int t0 = 0; t0 < count; t0 += 4) {
         int n_tok = min(4, count - t0);
-        int sl0 = sorted_slots[start + t0];
-        int sl1 = (n_tok > 1) ? sorted_slots[start + t0 + 1] : sl0;
-        int sl2 = (n_tok > 2) ? sorted_slots[start + t0 + 2] : sl0;
-        int sl3 = (n_tok > 3) ? sorted_slots[start + t0 + 3] : sl0;
-        int tk0 = sl0 / topk, tk1 = sl1 / topk, tk2 = sl2 / topk, tk3 = sl3 / topk;
+        int tk0 = sorted_slots[start + t0] / topk;
+        int tk1 = (n_tok > 1) ? (sorted_slots[start + t0 + 1] / topk) : tk0;
+        int tk2 = (n_tok > 2) ? (sorted_slots[start + t0 + 2] / topk) : tk0;
+        int tk3 = (n_tok > 3) ? (sorted_slots[start + t0 + 3] / topk) : tk0;
 
-#pragma unroll
+#pragma unroll 1
         for (int r = 0; r < 2; ++r) {
             int ch = ch_base + r;
             int nb = ch >> 7;
-            const uint8_t* wg_ptr = W1 + ((int64_t)eid * (2 * I) + ch) * H;
-            const uint8_t* wu_ptr = W1 + ((int64_t)eid * (2 * I) + I + ch) * H;
-            const float* wgs_ptr = W1s + ((int64_t)eid * (2 * NB_I) + nb) * G;
-            const float* wus_ptr = W1s + ((int64_t)eid * (2 * NB_I) + NB_I + nb) * G;
 
-            float ag0 = 0.f, ag1 = 0.f, ag2 = 0.f, ag3 = 0.f;
-            float au0 = 0.f, au1 = 0.f, au2 = 0.f, au3 = 0.f;
+            // --- Pass 1: Gate projection (only 1 weight stream + 4 FP32 accums live!) ---
+            float vg0 = 0.f, vg1 = 0.f, vg2 = 0.f, vg3 = 0.f;
+            {
+                const uint8_t* w_ptr = W1 + ((int64_t)eid * (2 * I) + ch) * H;
+                const float* ws_ptr = W1s + ((int64_t)eid * (2 * NB_I) + nb) * G;
+                uint4 w_cur = __ldg(reinterpret_cast<const uint4*>(w_ptr + lane16));
+                float ws_cur = __ldg(ws_ptr + (lane16 >> 7));
+#pragma unroll 1
+                for (int step = 0; step < 4; ++step) {
+                    int k_base = step * 512 + lane16;
+                    uint4 w_nxt = {0, 0, 0, 0};
+                    float ws_nxt = 0.f;
+                    if (step + 1 < 4) {
+                        int kn = k_base + 512;
+                        w_nxt = __ldg(reinterpret_cast<const uint4*>(w_ptr + kn));
+                        ws_nxt = __ldg(ws_ptr + (kn >> 7));
+                    }
+                    vg0 = fmaf(dot16_fp8_stream_bf16(w_cur, X_bf16 + static_cast<int64_t>(tk0) * H + k_base), ws_cur, vg0);
+                    if (n_tok > 1) vg1 = fmaf(dot16_fp8_stream_bf16(w_cur, X_bf16 + static_cast<int64_t>(tk1) * H + k_base), ws_cur, vg1);
+                    if (n_tok > 2) vg2 = fmaf(dot16_fp8_stream_bf16(w_cur, X_bf16 + static_cast<int64_t>(tk2) * H + k_base), ws_cur, vg2);
+                    if (n_tok > 3) vg3 = fmaf(dot16_fp8_stream_bf16(w_cur, X_bf16 + static_cast<int64_t>(tk3) * H + k_base), ws_cur, vg3);
+                    w_cur = w_nxt; ws_cur = ws_nxt;
+                }
+                vg0 = silu_f32(warp_sum_f32(vg0));
+                if (n_tok > 1) vg1 = silu_f32(warp_sum_f32(vg1));
+                if (n_tok > 2) vg2 = silu_f32(warp_sum_f32(vg2));
+                if (n_tok > 3) vg3 = silu_f32(warp_sum_f32(vg3));
+            }
 
-            uint4 wg_cur = __ldg(reinterpret_cast<const uint4*>(wg_ptr + lane * 16));
-            uint4 wu_cur = __ldg(reinterpret_cast<const uint4*>(wu_ptr + lane * 16));
-            float wgs_cur = __ldg(wgs_ptr + ((lane * 16) >> 7));
-            float wus_cur = __ldg(wus_ptr + ((lane * 16) >> 7));
-
-#pragma unroll
-            for (int step = 0; step < 4; ++step) {
-                int k_base = step * 512 + lane * 16;
-                uint4 wg_nxt, wu_nxt;
-                float wgs_nxt = 0.f, wus_nxt = 0.f;
-                if (step + 1 < 4) {
-                    int kn = (step + 1) * 512 + lane * 16;
-                    wg_nxt = __ldg(reinterpret_cast<const uint4*>(wg_ptr + kn));
-                    wu_nxt = __ldg(reinterpret_cast<const uint4*>(wu_ptr + kn));
-                    wgs_nxt = __ldg(wgs_ptr + (kn >> 7));
-                    wus_nxt = __ldg(wus_ptr + (kn >> 7));
+            // --- Pass 2: Up projection (reuses ALL weight & dot registers!) ---
+            float vu0 = 0.f, vu1 = 0.f, vu2 = 0.f, vu3 = 0.f;
+            {
+                const uint8_t* w_ptr = W1 + ((int64_t)eid * (2 * I) + I + ch) * H;
+                const float* ws_ptr = W1s + ((int64_t)eid * (2 * NB_I) + NB_I + nb) * G;
+                uint4 w_cur = __ldg(reinterpret_cast<const uint4*>(w_ptr + lane16));
+                float ws_cur = __ldg(ws_ptr + (lane16 >> 7));
+#pragma unroll 1
+                for (int step = 0; step < 4; ++step) {
+                    int k_base = step * 512 + lane16;
+                    uint4 w_nxt = {0, 0, 0, 0};
+                    float ws_nxt = 0.f;
+                    if (step + 1 < 4) {
+                        int kn = k_base + 512;
+                        w_nxt = __ldg(reinterpret_cast<const uint4*>(w_ptr + kn));
+                        ws_nxt = __ldg(ws_ptr + (kn >> 7));
+                    }
+                    vu0 = fmaf(dot16_fp8_stream_bf16(w_cur, X_bf16 + static_cast<int64_t>(tk0) * H + k_base), ws_cur, vu0);
+                    if (n_tok > 1) vu1 = fmaf(dot16_fp8_stream_bf16(w_cur, X_bf16 + static_cast<int64_t>(tk1) * H + k_base), ws_cur, vu1);
+                    if (n_tok > 2) vu2 = fmaf(dot16_fp8_stream_bf16(w_cur, X_bf16 + static_cast<int64_t>(tk2) * H + k_base), ws_cur, vu2);
+                    if (n_tok > 3) vu3 = fmaf(dot16_fp8_stream_bf16(w_cur, X_bf16 + static_cast<int64_t>(tk3) * H + k_base), ws_cur, vu3);
+                    w_cur = w_nxt; ws_cur = ws_nxt;
                 }
-                float2 fg[8];
-                unpack16_fp8_to_f2(wg_cur, fg);
-                {
-                    const __nv_bfloat16* p0 = X_bf16 + static_cast<int64_t>(tk0) * H + k_base;
-                    ag0 = fmaf(dot16_f2_bf16(fg, __ldg(reinterpret_cast<const uint4*>(p0)), __ldg(reinterpret_cast<const uint4*>(p0 + 8))), wgs_cur, ag0);
-                    if (n_tok > 1) {
-                        const __nv_bfloat16* p1 = X_bf16 + static_cast<int64_t>(tk1) * H + k_base;
-                        ag1 = fmaf(dot16_f2_bf16(fg, __ldg(reinterpret_cast<const uint4*>(p1)), __ldg(reinterpret_cast<const uint4*>(p1 + 8))), wgs_cur, ag1);
-                    }
-                    if (n_tok > 2) {
-                        const __nv_bfloat16* p2 = X_bf16 + static_cast<int64_t>(tk2) * H + k_base;
-                        ag2 = fmaf(dot16_f2_bf16(fg, __ldg(reinterpret_cast<const uint4*>(p2)), __ldg(reinterpret_cast<const uint4*>(p2 + 8))), wgs_cur, ag2);
-                    }
-                    if (n_tok > 3) {
-                        const __nv_bfloat16* p3 = X_bf16 + static_cast<int64_t>(tk3) * H + k_base;
-                        ag3 = fmaf(dot16_f2_bf16(fg, __ldg(reinterpret_cast<const uint4*>(p3)), __ldg(reinterpret_cast<const uint4*>(p3 + 8))), wgs_cur, ag3);
-                    }
+                vu0 = warp_sum_f32(vu0);
+                if (lane == 0) Mid[static_cast<int64_t>(sorted_slots[start + t0]) * I + ch] = __float2bfloat16_rn(vg0 * vu0);
+                if (n_tok > 1) {
+                    vu1 = warp_sum_f32(vu1);
+                    if (lane == 0) Mid[static_cast<int64_t>(sorted_slots[start + t0 + 1]) * I + ch] = __float2bfloat16_rn(vg1 * vu1);
                 }
-                float2 fu[8];
-                unpack16_fp8_to_f2(wu_cur, fu);
-                {
-                    const __nv_bfloat16* p0 = X_bf16 + static_cast<int64_t>(tk0) * H + k_base;
-                    au0 = fmaf(dot16_f2_bf16(fu, __ldg(reinterpret_cast<const uint4*>(p0)), __ldg(reinterpret_cast<const uint4*>(p0 + 8))), wus_cur, au0);
-                    if (n_tok > 1) {
-                        const __nv_bfloat16* p1 = X_bf16 + static_cast<int64_t>(tk1) * H + k_base;
-                        au1 = fmaf(dot16_f2_bf16(fu, __ldg(reinterpret_cast<const uint4*>(p1)), __ldg(reinterpret_cast<const uint4*>(p1 + 8))), wus_cur, au1);
-                    }
-                    if (n_tok > 2) {
-                        const __nv_bfloat16* p2 = X_bf16 + static_cast<int64_t>(tk2) * H + k_base;
-                        au2 = fmaf(dot16_f2_bf16(fu, __ldg(reinterpret_cast<const uint4*>(p2)), __ldg(reinterpret_cast<const uint4*>(p2 + 8))), wus_cur, au2);
-                    }
-                    if (n_tok > 3) {
-                        const __nv_bfloat16* p3 = X_bf16 + static_cast<int64_t>(tk3) * H + k_base;
-                        au3 = fmaf(dot16_f2_bf16(fu, __ldg(reinterpret_cast<const uint4*>(p3)), __ldg(reinterpret_cast<const uint4*>(p3 + 8))), wus_cur, au3);
-                    }
+                if (n_tok > 2) {
+                    vu2 = warp_sum_f32(vu2);
+                    if (lane == 0) Mid[static_cast<int64_t>(sorted_slots[start + t0 + 2]) * I + ch] = __float2bfloat16_rn(vg2 * vu2);
                 }
-                wg_cur = wg_nxt; wu_cur = wu_nxt; wgs_cur = wgs_nxt; wus_cur = wus_nxt;
-            }
-            float vg0 = warp_sum_f32(ag0), vu0 = warp_sum_f32(au0);
-            if (lane == 0) Mid[static_cast<int64_t>(sl0) * I + ch] = __float2bfloat16_rn(silu_f32(vg0) * vu0);
-            if (n_tok > 1) {
-                float vg1 = warp_sum_f32(ag1), vu1 = warp_sum_f32(au1);
-                if (lane == 0) Mid[static_cast<int64_t>(sl1) * I + ch] = __float2bfloat16_rn(silu_f32(vg1) * vu1);
-            }
-            if (n_tok > 2) {
-                float vg2 = warp_sum_f32(ag2), vu2 = warp_sum_f32(au2);
-                if (lane == 0) Mid[static_cast<int64_t>(sl2) * I + ch] = __float2bfloat16_rn(silu_f32(vg2) * vu2);
-            }
-            if (n_tok > 3) {
-                float vg3 = warp_sum_f32(ag3), vu3 = warp_sum_f32(au3);
-                if (lane == 0) Mid[static_cast<int64_t>(sl3) * I + ch] = __float2bfloat16_rn(silu_f32(vg3) * vu3);
+                if (n_tok > 3) {
+                    vu3 = warp_sum_f32(vu3);
+                    if (lane == 0) Mid[static_cast<int64_t>(sorted_slots[start + t0 + 3]) * I + ch] = __float2bfloat16_rn(vg3 * vu3);
+                }
             }
         }
     }

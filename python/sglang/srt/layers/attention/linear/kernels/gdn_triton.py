@@ -1,3 +1,4 @@
+import os
 from typing import Optional
 
 import torch
@@ -236,6 +237,42 @@ class TritonGDNKernel(LinearAttnKernelBase):
             # The external NPU kernel does not expose the optional write-back
             # control. Its existing behavior is equivalent to True.
             inplace_update_args = {}
+
+        # SM89-P8-FLASHQLA-GDN: Fused SM89 GDN Chunked Prefill (FlashQLA algebraic reformulation + gate-driven CP)
+        if (
+            os.environ.get("SGLANG_QWEN4_SM89_FLASHQLA_GDN", "0") == "1"
+            and out is None
+            and output_indices is None
+            and not kwargs.get("needs_track_state", False)
+            and kwargs.get("track_state") is None
+            and kwargs.get("chunk_indices") is None
+            and q.is_cuda
+            and q.dtype == torch.bfloat16
+            and k.dtype == torch.bfloat16
+            and v.dtype == torch.bfloat16
+            and q.dim() == 4
+            and q.shape[0] == 1
+            and q.shape[3] == 128
+            and v.shape[3] == 128
+            and ssm_states is not None
+            and ssm_states.dtype == torch.bfloat16
+            and query_start_loc is not None
+        ):
+            from sglang.srt.layers.sm89_qwen4_p5_helpers import get_p8_gdn_ext
+            _p8g = get_p8_gdn_ext()
+            if _p8g is not None:
+                if not getattr(self, "_sm89_p8_gdn_logged", False):
+                    self._sm89_p8_gdn_logged = True
+                    import logging as _lg
+                    _lg.getLogger(__name__).info(
+                        "[SM89-P8] FlashQLA GDN Chunked Prefill active! q=%s v=%s state=%s",
+                        tuple(q.shape), tuple(v.shape), tuple(ssm_states.shape),
+                    )
+                _o = _p8g.flashqla_gdn_prefill_v3(
+                    q, k, v, g, beta, ssm_states, cache_indices, query_start_loc,
+                    float(k.shape[-1] ** -0.5), bool(use_qk_l2norm_in_kernel), bool(inplace_update), 0,
+                )
+                return _o, None, None
 
         return chunk_gated_delta_rule(
             q=q,

@@ -1116,6 +1116,29 @@ class UnquantizedLinearMethod(LinearMethodBase):
             if _p6 is not None:
                 _xc = x if x.is_contiguous() else x.contiguous()
                 return _p6.bf16_gemv_small_mn(_xc, layer.weight, bias)
+        # SM89-P8-BF16-LT: Unlocked-4090 large-tile (256x128/128x256) cuBLASLt BF16 GEMM (L2 94%->70%, TC 60%->91-95%!)
+        if (
+            os.environ.get("SGLANG_QWEN4_SM89_BF16_LT", "0") == "1"
+            and bias is None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and x.shape[0] >= 256
+            and type(layer.weight.data) is torch.Tensor
+            and layer.weight.dtype == torch.bfloat16
+            and layer.weight.dim() == 2
+            and layer.weight.shape[0] >= 512
+            and layer.weight.shape[0] % 64 == 0
+            and layer.weight.shape[1] % 64 == 0
+            and layer.weight.is_contiguous()
+        ):
+            from sglang.srt.layers.sm89_qwen4_p5_helpers import get_p8_bf16_ext
+            _p8b = get_p8_bf16_ext()
+            if _p8b is not None:
+                if not getattr(UnquantizedLinearMethod, "_sm89_p8_bf16_logged", False):
+                    UnquantizedLinearMethod._sm89_p8_bf16_logged = True
+                    logger.info("[SM89-P8] Tuned cuBLASLt BF16 Dense active! x=%s w=%s", tuple(x.shape), tuple(layer.weight.shape))
+                return _p8b.bf16_lt_linear(x, layer.weight)
         # _skip_aiter_unquant marks deterministic mode; the TLX plan also varies with M.
         if (
             _use_tlx_gemm

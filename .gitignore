@@ -7,6 +7,8 @@ build/
 *.p4bak
 *.p5bak
 *.p6bak
+*.p8bak
+*.spillbak
 *.bak
 *.orig
 *.log

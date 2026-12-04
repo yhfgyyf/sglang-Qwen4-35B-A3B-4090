@@ -523,13 +523,15 @@ sm89_dflash_splitkv_stage2_kernel(
     const int g    = qh & 7;
     const int r    = tok * 8 + g; // 0..63
 
-    float lse[32];
+    __shared__ float lse[32];
+    if (d < num_splits) {
+        int slot = (b * num_splits + d) * 2 + kv_h;
+        lse[d] = __ldg(PartLSE + static_cast<int64_t>(slot) * 64 + r);
+    }
+    __syncthreads();
     float max_lse = -1e30f;
     for (int s = 0; s < num_splits; ++s) {
-        int slot = (b * num_splits + s) * 2 + kv_h;
-        float v = __ldg(PartLSE + static_cast<int64_t>(slot) * 64 + r);
-        lse[s] = v;
-        max_lse = fmaxf(max_lse, v);
+        max_lse = fmaxf(max_lse, lse[s]);
     }
 
     float acc = 0.0f;

@@ -36,6 +36,12 @@ EXTENSION_SPECS: Dict[str, tuple[str, str, Optional[str]]] = {
     "p5_hc": ("sm89_qwen4_p5_hc", "sm89_qwen4_p5_hc.cu", None),
     "p6_dec": ("sm89_qwen4_p6_decode", "sm89_qwen4_p6_decode.cu", None),
     "p7_turbo": ("sm89_qwen4_p7_turbo", "sm89_qwen4_p7_turbo.cu", None),
+    "p8_bf16": ("sm89_qwen4_p8_bf16", "sm89_qwen4_p8_bf16.cu", None),
+    "p8_gdn": ("sm89_qwen4_p8_gdn", "sm89_qwen4_p8_gdn.cu", None),
+}
+
+_EXTRA_LDFLAGS: Dict[str, list[str]] = {
+    "p8_bf16": ["-lcublasLt"],
 }
 
 _EXT_CACHE: Dict[str, object] = {}
@@ -91,6 +97,7 @@ def build_sm89_ext(key: str, *, into_pkg_lib: bool = False, verbose: bool = Fals
             "-gencode=arch=compute_89,code=sm_89",
         ],
         extra_cflags=["-O3"],
+        extra_ldflags=_EXTRA_LDFLAGS.get(key, []),
         verbose=verbose,
     )
     so_path = build_dir / f"{mod_name}.so"

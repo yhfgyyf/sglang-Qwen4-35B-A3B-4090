@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Optimized single RTX 4090 48GB launcher for Qwen4-35B-A3B-FP8 + DFlash2-FP8 + NVFP4 1.84M Dual-Tier KV
+# Optimized single RTX 4090 48GB launcher for Qwen4-35B-A3B-FP8 + DFlash2-FP8 + NVFP4 1.53M Dual-Tier KV
 set -euo pipefail
 
 MODEL_PATH="${MODEL_PATH:-/path/to/Qwen4-35B-A3B-FP8}"
@@ -14,7 +14,7 @@ HOST_KV_SLOTS="${HOST_KV_SLOTS:-1048576}"
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export PYTHONUNBUFFERED=1
 
-# SM89 P1-P7 Turbo Optimizations (zero online quantization of target model weights!)
+# SM89 P1-P8 Optimizations (zero online quantization of target model weights!)
 export SGLANG_QWEN4_ONLINE_FP8_DENSE="${SGLANG_QWEN4_ONLINE_FP8_DENSE:-0}"
 export SGLANG_QWEN4_ONLINE_FP8_MSE="${SGLANG_QWEN4_ONLINE_FP8_MSE:-0}"
 export SGLANG_QWEN4_SM89_MOE="${SGLANG_QWEN4_SM89_MOE:-1}"
@@ -33,6 +33,8 @@ export SGLANG_QWEN4_FP8_LM_HEAD="${SGLANG_QWEN4_FP8_LM_HEAD:-0}"
 export SGLANG_QWEN4_SM89_DFLASH_TC="${SGLANG_QWEN4_SM89_DFLASH_TC:-1}"
 export SGLANG_QWEN4_SM89_DFLASH_ATTN="${SGLANG_QWEN4_SM89_DFLASH_ATTN:-1}"
 export SGLANG_QWEN4_SM89_BF16_GEMV="${SGLANG_QWEN4_SM89_BF16_GEMV:-1}"
+export SGLANG_QWEN4_SM89_BF16_LT="${SGLANG_QWEN4_SM89_BF16_LT:-1}"
+export SGLANG_QWEN4_SM89_FLASHQLA_GDN="${SGLANG_QWEN4_SM89_FLASHQLA_GDN:-1}"
 export SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT="${SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT:-1}"
 
 # Safe DFlash2 CUDA Graph flags

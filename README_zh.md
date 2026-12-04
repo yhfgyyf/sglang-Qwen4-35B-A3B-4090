@@ -15,12 +15,12 @@
 
 | 测试场景 | 基线 SGLang | **本项目（原版权重）** | 提速 |
 |---|---:|---:|---:|
-| **单并发 Prefill**（长上下文） | `1,950 tok/s` | **`18,000+ tok/s`**（39.7K TTFT `2.21 s`） | **9.2×+** |
-| **单并发 Decode (B=1)** | `33.5 tok/s` | **`389.6 tok/s`**（真实 12K DSH 对话 `~380 tok/s`） | **~11.6×** |
-| **10 并发稳态 Decode (B=10)** | `~123 tok/s` | **`860–1,571 tok/s`**（`34.9 ms/步`，全量 CUDA Graph） | **7.0–12.8×** |
+| **单并发 Prefill**（20K–29K 真实长文） | `1,950 tok/s` | **`20,140 tok/s`**（峰值 `20,433 tok/s`，**零主模型量化**） | **10.3×** |
+| **单并发 Decode (B=1)** | `33.5 tok/s` | **`203.1 tok/s`**（20K–29K 真实均速，`14.0 ms/步`，高命中最高 `389.6 tok/s`） | **6.1–11.6×** |
+| **10 并发稳态 Decode (B=10)** | `~123 tok/s` | **`664–860+ tok/s`**（`39.2 ms/步`，全量 CUDA Graph） | **5.4–7.0×+** |
 | **KV Cache 总上下文容量** | `1.05M`（伴随专家换页） | **`1,528,192 tokens`**（GPU 热 NVFP4 `480K` + 惰性 Host UVA `1.05M`，开机 `0 B` 锁页） | **零换页** |
 
-核心优化：消除 `paged_experts` PCIe 换页（256 专家全 GPU 常驻）、不量化主模型任何原始权重（dense/visual/HC/`lm_head` 全保持原版 BF16）、Decode/Verify/Draft 全链路 CUDA Graph、定制 SM89 内核（`moe_decode_v5` BF16+FP32 累加、`qsa_decode_nvfp4_tc_split`、`dflash_draft_splitkv_bf16`、`bf16_gemv_small_mn`、融合 `silu_mul_quant_fp8_g128`）及 `DFlashDraftKVRing`。
+核心优化：消除 `paged_experts` PCIe 换页（256 专家全 GPU 常驻）、不量化主模型任何原始权重（dense/visual/HC/`lm_head` 全保持原版 BF16）、Decode/Verify/Draft 全链路 CUDA Graph（GPU 有效忙碌 `98.2%–99.1%`）、11 个全 0-spill 定制 SM89 算子——含解锁 4090 大 Tile `256×128` BF16 `cuBLASLt` GEMM（L2 `94%→70%`、TC `61%→91–95%`）、参考 [**QwenLM/FlashQLA**](https://github.com/QwenLM/FlashQLA) 的 SM89 融合 GDN Chunked Prefill（较 FLA Triton 提速 `2.60×`）、0-spill FP32 累加 `moe_decode_v5`（`93.9%` DRAM）、`qsa_decode_nvfp4_tc_split`、`dflash_draft_splitkv_bf16`、融合 `silu_mul_quant_fp8_g128` 及 `DFlashDraftKVRing`。
 
 ---
 

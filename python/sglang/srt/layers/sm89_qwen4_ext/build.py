@@ -1,4 +1,4 @@
-"""CLI builder to compile all 9 SM89 CUDA extensions for Qwen4-35B-A3B on RTX 4090."""
+"""CLI builder to compile all 11 SM89 CUDA extensions for Qwen4-35B-A3B on RTX 4090."""
 
 from __future__ import annotations
 

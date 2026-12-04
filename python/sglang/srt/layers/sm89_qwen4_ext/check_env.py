@@ -114,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"GEMM   : [SKIP] GPU memory busy ({type(exc).__name__}); stop active GPU job to run GEMM probe")
 
-    # Load all 9 SM89 extensions
+    # Load all 11 SM89 extensions
     print("SM89 Extensions:")
     for key in EXTENSION_SPECS:
         mod = load_sm89_ext(key)

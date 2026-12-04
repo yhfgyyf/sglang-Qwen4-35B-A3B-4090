@@ -26,6 +26,8 @@ DEFAULT_SM89_ENV: dict[str, str] = {
     "SGLANG_QWEN4_SM89_DFLASH_TC": "1",
     "SGLANG_QWEN4_SM89_DFLASH_ATTN": "1",
     "SGLANG_QWEN4_SM89_BF16_GEMV": "1",
+    "SGLANG_QWEN4_SM89_BF16_LT": "1",
+    "SGLANG_QWEN4_SM89_FLASHQLA_GDN": "1",
     "SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT": "1",
     "SGLANG_OPT_DFLASH_AUX_GRAPH": "0",
     "SGLANG_OPT_DFLASH_COMMIT_METADATA": "0",
@@ -38,7 +40,7 @@ DEFAULT_SM89_ENV: dict[str, str] = {
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sglang-qwen4-4090",
-        description="Launch Qwen4-35B-A3B-FP8 on RTX 4090 48GB with SM89 P7-Turbo + DFlash2-FP8 + NVFP4 1.84M Dual-Tier KV.",
+        description="Launch Qwen4-35B-A3B-FP8 on RTX 4090 48GB with SM89 P1-P8 + DFlash2-FP8 + NVFP4 1.53M Dual-Tier KV.",
     )
     parser.add_argument("--model-path", required=True, help="Path to Qwen4-35B-A3B-FP8 weights")
     parser.add_argument("--draft-model-path", required=True, help="Path to Qwen4-35B-A3B-Dflash2-FP8 weights")

@@ -145,10 +145,49 @@ def test_p7_qsa_and_hc_v4_cuda_graph():
     print(f"[PASS] P7 QSA TC Split-KV (cos={cq:.6f}, CG bit-exact) & HC v4 512-CTA (cos={ch:.6f}, CG bit-exact)")
 
 
+def test_p8_bf16_lt_and_flashqla_gdn():
+    p8_bf16 = load_sm89_ext("p8_bf16")
+    p8_gdn = load_sm89_ext("p8_gdn")
+    assert p8_bf16 is not None and p8_gdn is not None
+
+    # 1. Unlocked-4090 large-tile BF16 cuBLASLt GEMM
+    x = torch.randn(2048, 2048, dtype=torch.bfloat16, device="cuda") * 0.2
+    w = torch.randn(12288, 2048, dtype=torch.bfloat16, device="cuda") * 0.02
+    ref = F.linear(x, w)
+    out = p8_bf16.bf16_lt_linear(x, w)
+    assert (out - ref).abs().max().item() <= 0.015625 and _cos(out, ref) > 0.99999
+
+    # 2. FlashQLA-style SM89 Fused GDN Chunked Prefill (parity vs FLA Triton)
+    from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
+
+    T, Hk, Hv, D = 2048, 16, 32, 128
+    q = torch.randn(1, T, Hk, D, dtype=torch.bfloat16, device="cuda") * 0.2
+    k = torch.randn(1, T, Hk, D, dtype=torch.bfloat16, device="cuda") * 0.2
+    v = torch.randn(1, T, Hv, D, dtype=torch.bfloat16, device="cuda") * 0.2
+    g = -torch.rand(1, T, Hv, dtype=torch.float32, device="cuda") * 0.5
+    beta = torch.sigmoid(torch.randn(1, T, Hv, dtype=torch.bfloat16, device="cuda"))
+    cu = torch.tensor([0, T], dtype=torch.long, device="cuda")
+    idx = torch.tensor([0], dtype=torch.int32, device="cuda")
+    s_ref = torch.randn(1, Hv, D, D, dtype=torch.bfloat16, device="cuda") * 0.1
+    s_new = s_ref.clone()
+    o_ref = chunk_gated_delta_rule(
+        q, k, v, g=g, beta=beta, initial_state=s_ref, initial_state_indices=idx,
+        cu_seqlens=cu, use_qk_l2norm_in_kernel=True, inplace_update=True,
+    )[0]
+    o_new = p8_gdn.flashqla_gdn_prefill_v3(
+        q, k, v, g, beta, s_new, idx, cu, 1.0 / math.sqrt(D), True, True, 0
+    )
+    co = _cos(o_new, o_ref)
+    cs = _cos(s_new, s_ref)
+    assert co > 0.9999 and cs > 0.9999
+    print(f"[PASS] P8 BF16-LT (max_err={(out-ref).abs().max().item():.5f}) & FlashQLA-GDN (O cos={co:.6f}, S cos={cs:.6f})")
+
+
 if __name__ == "__main__":
     torch.manual_seed(0)
     test_dense_and_lmhead()
     test_moe_v5()
     test_dflash_splitkv_and_silu_quant()
     test_p7_qsa_and_hc_v4_cuda_graph()
+    test_p8_bf16_lt_and_flashqla_gdn()
     print("ALL SM89 KERNEL TESTS PASSED!")

@@ -42,6 +42,15 @@ def get_p7_ext():
     return _load_ext("p7_turbo", "sm89_qwen4_p7_turbo", "build_p7/sm89_qwen4_p7_turbo.so")
 
 
+# SM89-P8-EXT (Unlocked 4090 Tuned BF16 cuBLASLt + FlashQLA-style Fused GDN Chunked Prefill)
+def get_p8_bf16_ext():
+    return _load_ext("p8_bf16", "sm89_qwen4_p8_bf16", "build_p8_bf16/sm89_qwen4_p8_bf16.so")
+
+
+def get_p8_gdn_ext():
+    return _load_ext("p8_gdn", "sm89_qwen4_p8_gdn", "build_p8_gdn/sm89_qwen4_p8_gdn.so")
+
+
 @torch.no_grad()
 def quantize_per_channel_mse_fp8(
     weight: torch.Tensor,

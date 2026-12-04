@@ -15,12 +15,12 @@ Extreme-performance fork of [**SGLang**](https://github.com/sgl-project/sglang) 
 
 | Workload | Baseline SGLang | **This Repo (Native Weights)** | Speedup |
 |---|---:|---:|---:|
-| **Single-Conc Prefill** (long prompt) | `1,950 tok/s` | **`18,000+ tok/s`** (`39.7K` TTFT `2.21 s`; `20,084 tok/s` with optional online dense FP8) | **9.2–10.3×** |
-| **Single-Conc Decode (B=1)** | `33.5 tok/s` | **`389.6 tok/s`** (`~380 tok/s` on real 12K DSH responses) | **~11.6×** |
-| **10-Conc Sustained Decode (B=10)** | `~123 tok/s` | **`860–1,571 tok/s`** (`34.9 ms/step` full CUDA Graph) | **7.0–12.8×** |
+| **Single-Conc Prefill** (20K–29K real logs) | `1,950 tok/s` | **`20,140 tok/s`** (peak `20,433 tok/s`, **0% target quantization**) | **10.3×** |
+| **Single-Conc Decode (B=1)** | `33.5 tok/s` | **`203.1 tok/s`** avg on 20K–29K logs (`14.0 ms/step`, up to `389.6 tok/s`) | **6.1–11.6×** |
+| **10-Conc Sustained Decode (B=10)** | `~123 tok/s` | **`664–860+ tok/s`** (`39.2 ms/step` full CUDA Graph) | **5.4–7.0×+** |
 | **Total KV Cache Context** | `1.05M` (with expert swapping) | **`1,528,192 tokens`** (`480K` hot GPU NVFP4 + `1.05M` lazy-pinned host UVA, `0 B` pinned at boot) | **Zero swap** |
 
-Key optimizations: zero `paged_experts` PCIe swapping (all 256 experts on GPU), 100% untouched checkpoint weights (no startup quantization of dense/visual/HC/`lm_head`), Decode/Verify/Draft full CUDA Graphs, custom SM89 kernels (`moe_decode_v5` BF16+FP32-accum, `qsa_decode_nvfp4_tc_split`, `dflash_draft_splitkv_bf16`, `bf16_gemv_small_mn`, fused `silu_mul_quant_fp8_g128`), and `DFlashDraftKVRing`.
+Key optimizations: zero `paged_experts` PCIe swapping (all 256 experts on GPU), 100% untouched checkpoint weights (no startup quantization of dense/visual/HC/`lm_head`), Decode/Verify/Draft full CUDA Graphs (`98.2%–99.1%` GPU busy), 11 zero-spill SM89 CUDA extensions — including unlocked-4090 large-tile `256×128` BF16 `cuBLASLt` GEMM (`L2 94%→70%`, `TC 61%→91–95%`), SM89 port of [**QwenLM/FlashQLA**](https://github.com/QwenLM/FlashQLA) fused GDN chunked prefill (`2.60×` vs FLA Triton), zero-spill FP32-accum `moe_decode_v5` (`93.9%` DRAM), `qsa_decode_nvfp4_tc_split`, `dflash_draft_splitkv_bf16`, fused `silu_mul_quant_fp8_g128`, and `DFlashDraftKVRing`.
 
 ---
 
@@ -81,7 +81,7 @@ pip install --no-build-isolation -e .
 sglang-qwen4-build-ext --into-pkg-lib
 ```
 
-Verify GPU unlock & all 9 SM89 extensions:
+Verify GPU unlock & all 11 SM89 extensions:
 
 ```bash
 sglang-qwen4-check-env
