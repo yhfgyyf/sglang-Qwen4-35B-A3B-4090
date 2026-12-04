@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+*.p4bak
+*.p5bak
+*.p6bak
+*.bak
+*.orig
+*.log
+*.pid
+*.nsys-rep
+*.sqlite
+# Precompiled .so binaries are bundled in GitHub Release wheels, not tracked in git
+python/sglang/srt/layers/sm89_qwen4_ext/lib/*.so

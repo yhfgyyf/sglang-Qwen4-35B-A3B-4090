@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Optimized single RTX 4090 48GB launcher for Qwen4-35B-A3B-FP8 + DFlash2-FP8 + NVFP4 1.84M Dual-Tier KV
+set -euo pipefail
+
+MODEL_PATH="${MODEL_PATH:-/path/to/Qwen4-35B-A3B-FP8}"
+DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:-/path/to/Qwen4-35B-A3B-Dflash2-FP8}"
+HOST="${HOST:-0.0.0.0}"
+PORT="${PORT:-30000}"
+MEM_FRAC="${MEM_FRAC:-0.94}"
+CHUNK_SIZE="${CHUNK_SIZE:-8192}"
+MAX_REQS="${MAX_REQS:-10}"
+HOST_KV_SLOTS="${HOST_KV_SLOTS:-1048576}"
+
+export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+export PYTHONUNBUFFERED=1
+
+# SM89 P1-P7 Turbo Optimizations
+export SGLANG_QWEN4_ONLINE_FP8_DENSE="${SGLANG_QWEN4_ONLINE_FP8_DENSE:-pc_tc}"
+export SGLANG_QWEN4_ONLINE_FP8_MSE="${SGLANG_QWEN4_ONLINE_FP8_MSE:-1}"
+export SGLANG_QWEN4_SM89_MOE="${SGLANG_QWEN4_SM89_MOE:-1}"
+export SGLANG_QWEN4_SM89_MOE_V5="${SGLANG_QWEN4_SM89_MOE_V5:-1}"
+export SGLANG_QWEN4_SM89_QSA="${SGLANG_QWEN4_SM89_QSA:-1}"
+export SGLANG_QWEN4_SM89_QSA_TC_DEC="${SGLANG_QWEN4_SM89_QSA_TC_DEC:-1}"
+export SGLANG_QSA_LAZY_HOST_KV="${SGLANG_QSA_LAZY_HOST_KV:-1}"
+export SGLANG_QSA_HOST_KV_SLOTS="${HOST_KV_SLOTS}"
+export SGLANG_ENABLE_DFLASH_DRAFT_KV_RING="${SGLANG_ENABLE_DFLASH_DRAFT_KV_RING:-1}"
+export SGLANG_QWEN4_SM89_HC="${SGLANG_QWEN4_SM89_HC:-1}"
+export SGLANG_QWEN4_SM89_HC_FP8="${SGLANG_QWEN4_SM89_HC_FP8:-1}"
+export SGLANG_QWEN4_SM89_HC_V2="${SGLANG_QWEN4_SM89_HC_V2:-1}"
+export SGLANG_QWEN4_SM89_HC_V4="${SGLANG_QWEN4_SM89_HC_V4:-1}"
+export SGLANG_QWEN4_SM89_GDN="${SGLANG_QWEN4_SM89_GDN:-0}"
+export SGLANG_QWEN4_FP8_LM_HEAD="${SGLANG_QWEN4_FP8_LM_HEAD:-both}"
+export SGLANG_QWEN4_SM89_DFLASH_TC="${SGLANG_QWEN4_SM89_DFLASH_TC:-1}"
+export SGLANG_QWEN4_SM89_DFLASH_ATTN="${SGLANG_QWEN4_SM89_DFLASH_ATTN:-1}"
+export SGLANG_QWEN4_SM89_BF16_GEMV="${SGLANG_QWEN4_SM89_BF16_GEMV:-1}"
+export SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT="${SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT:-1}"
+
+# Safe DFlash2 CUDA Graph flags
+export SGLANG_OPT_DFLASH_AUX_GRAPH=0
+export SGLANG_OPT_DFLASH_COMMIT_METADATA=0
+export SGLANG_OPT_DFLASH_AUX_OVERLAP=0
+export SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH=0
+export SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1
+
+exec python3 -m sglang.launch_server \
+  --model-path "${MODEL_PATH}" \
+  --trust-remote-code \
+  --served-model-name Qwen4-35B-A3B-FP8 \
+  --host "${HOST}" --port "${PORT}" \
+  --context-length 1048576 \
+  --max-running-requests "${MAX_REQS}" \
+  --kv-cache-dtype fp4_e4m3_block16 \
+  --qsa-indexer-dtype fp8_e4m3 \
+  --mamba-ssm-dtype bfloat16 \
+  --linear-attn-backend triton \
+  --attention-backend triton \
+  --moe-runner-backend triton \
+  --ple-offload-embedding \
+  --ple-offload-backend pinned \
+  --mem-fraction-static "${MEM_FRAC}" \
+  --chunked-prefill-size "${CHUNK_SIZE}" \
+  --disable-radix-cache \
+  --max-mamba-cache-size "${MAX_REQS}" \
+  --cuda-graph-backend-prefill disabled \
+  --cuda-graph-backend-decode full \
+  --cuda-graph-bs-decode 1 2 4 6 8 10 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-model-path "${DRAFT_MODEL_PATH}" \
+  --speculative-num-draft-tokens 8 \
+  --speculative-draft-kv-cache-dtype bfloat16 \
+  --reasoning-parser qwen4 \
+  --tool-call-parser qwen4 \
+  --enable-metrics \
+  "$@"

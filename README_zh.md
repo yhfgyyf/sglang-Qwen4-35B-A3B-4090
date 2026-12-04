@@ -1,0 +1,125 @@
+# sglang-Qwen4-35B-A3B-4090
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/yhfgyyf/sglang-Qwen4-35B-A3B-4090)](https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases)
+[![ModelScope DFlash2-FP8](https://img.shields.io/badge/ModelScope-DFlash2--FP8-purple.svg)](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8)
+
+**[English](README.md)** | **中文**
+
+基于 [**SGLang**](https://github.com/sgl-project/sglang)（Qwen4 day-0 commit `b69214f35`）深度定制的单卡 **RTX 4090 48GB (`sm_89`)** 极限推理分支，面向 **`Qwen4-35B-A3B-FP8`**（支持纯文本 + FP8 视觉多模态）：256 专家全驻留 GPU、全链路定制 SM89 CUDA 算子、**DFlash2-FP8** 投机解码与原生 **NVFP4 双层 KV Cache（总容量 `1.84M` tokens）**。
+
+---
+
+## 实测性能（单卡 RTX 4090 48GB，真实 20K–29K 长对话）
+
+| 测试场景 | 基线 SGLang | **本项目 (P7-Turbo)** | 提速 |
+|---|---:|---:|---:|
+| **单并发 Prefill**（20.5K–28.8K 输入） | `1,950 tok/s` | **`20,084 tok/s`**（27K TTFT `1.34 s`） | **10.3×** |
+| **单并发 Decode (B=1)** | `33.5 tok/s` | **平均 `257.8 tok/s`**（峰值 **`435.9 tok/s`**，`10.85 ms/步`） | **7.7×** |
+| **10 并发稳态 Decode (B=10)** | `~123 tok/s` | **`873.5–957.4 tok/s`**（`33.95 ms/步`） | **7.1–7.8×** |
+| **KV Cache 总上下文容量** | `1.05M`（伴随专家换页） | **`1,841,408 tokens`**（GPU 热 NVFP4 `792K` + 惰性 Host UVA `1.05M`，开机 `0 B` 锁页；实测 **10×108K = 1.08M** 同时在途零 OOM） | **零换页** |
+
+核心优化：消除 `paged_experts` PCIe 换页（256 专家全 GPU 常驻）、Decode/Verify/Draft 全链路 CUDA Graph、定制 SM89 内核（`dense_decode_tc_pc` 87–94% HBM、`moe_decode_v5` 91% HBM、`qsa_decode_nvfp4_tc_split` B=10 快 5.5×、`dflash_draft_splitkv_bf16` B=1 快 9.4×、512-CTA 4 分支并行 `hc_mix_fp8_v4`、融合 `silu_mul_quant_fp8_g128` 94.7% HBM）、在线 FP8 稠密/视觉/HC/LM Head 量化及 `DFlashDraftKVRing`。
+
+---
+
+## 1. 解锁 RTX 4090 FP8 / Tensor Core 算力（必需）
+
+消费级 RTX 4090 默认限制半速 Tensor Core，需先通过 [**JustAResearcher/gpu-unlock-ada**](https://github.com/JustAResearcher/gpu-unlock-ada) 解锁全速算力（实测 FP8 `654 TFLOPS` / BF16 `330 TFLOPS`）。
+
+一键安装并写入 GRUB 引导参数（Linux，完成后必须**冷关机重启**）：
+
+```bash
+bash scripts/unlock_4090_fp8.sh
+# 彻底断电关机后再开机，验证解锁状态：
+sglang-qwen4-check-env
+```
+
+---
+
+## 2. 模型与 DFlash2 权重地址（ModelScope / HuggingFace）
+
+| 权重名称 | ModelScope | HuggingFace |
+|---|---|---|
+| **Qwen4-35B-A3B-FP8**（主模型） | [Qwen/Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) |
+| **Qwen4-35B-A3B-Dflash2-FP8**（推荐草稿模型，534 MB） | [yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | 由 [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 高精度量化 |
+| **Qwen4-35B-A3B-Dflash2**（原版 BF16，790 MB） | [RadixArk/Qwen4-35B-A3B-Dflash2](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) |
+
+ModelScope 一键下载：
+
+```bash
+pip install -U modelscope
+modelscope download --model Qwen/Qwen4-35B-A3B-FP8 --local_dir ./models/Qwen4-35B-A3B-FP8
+modelscope download --model yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8 --local_dir ./models/Qwen4-35B-A3B-Dflash2-FP8
+```
+
+---
+
+## 3. 环境安装
+
+硬件与环境要求：Linux x86_64、已解锁的 **RTX 4090 48GB** (`sm_89`)、**60GB+ 主机内存**（用于 PLE N-gram 锁页表与惰性 Host KV）、Python 3.12、CUDA 12.8/13.0、PyTorch（含 `sglang-kernel` 与 `triton`）。
+
+### 方式 A：直接安装 Release 预编译 `.whl`（推荐）
+
+```bash
+conda create -n qwen4 python=3.12 -y && conda activate qwen4
+
+# 安装与本地 CUDA 匹配的 PyTorch / Triton / sglang-kernel
+pip install torch triton sglang-kernel transformers
+
+# 安装 Release whl 包（内置预编译 SM89 .so 算子，跨版本自动 JIT 回退编译）
+pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v1.0.0/sglang_qwen4_4090-1.0.0-py3-none-any.whl
+```
+
+### 方式 B：从源码安装
+
+```bash
+git clone https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090.git
+cd sglang-Qwen4-35B-A3B-4090
+pip install --no-build-isolation -e .
+sglang-qwen4-build-ext --into-pkg-lib
+```
+
+运行环境与算力解锁检测：
+
+```bash
+sglang-qwen4-check-env
+```
+
+---
+
+## 4. 启动 Server
+
+### 一键命令启动（`pip install` 后直接可用）
+
+```bash
+sglang-qwen4-4090 \
+  --model-path ./models/Qwen4-35B-A3B-FP8 \
+  --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
+  --host 0.0.0.0 --port 30000
+```
+
+### 或使用启动脚本
+
+```bash
+MODEL_PATH=./models/Qwen4-35B-A3B-FP8 \
+DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-Dflash2-FP8 \
+PORT=30000 \
+bash scripts/launch_server.sh
+```
+
+---
+
+## 5. 测试与压测
+
+```bash
+# SM89 自定义算子精度与 CUDA Graph 变输入回放测试
+python3 tests/test_sm89_kernels.py
+
+# 端到端 Prefill / 单并发 Decode / 10 并发 Decode / 多模态视觉测试（加 --stress-1m 可测 10×105K 1M 上下文）
+python3 tests/bench_server.py --base-url http://127.0.0.1:30000
+```
+
+## 开源协议
+
+MIT License（详见 [LICENSE](LICENSE)）。Fork 自 [sgl-project/sglang](https://github.com/sgl-project/sglang)（Apache-2.0）。

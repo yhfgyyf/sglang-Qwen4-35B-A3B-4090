@@ -1,0 +1,81 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sglang-qwen4-4090"
+version = "1.0.0"
+description = "Extreme-performance SGLang fork for Qwen4-35B-A3B-FP8 on single RTX 4090 48GB (SM89 CUDA kernels, DFlash2-FP8, native NVFP4 dual-tier 1.84M KV)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Environment :: GPU :: NVIDIA CUDA",
+]
+dependencies = [
+  "aiohttp",
+  "blake3>=1.0.0",
+  "compressed-tensors>=0.14.0",
+  "einops",
+  "fastapi",
+  "modelscope",
+  "msgspec",
+  "ninja",
+  "numpy",
+  "nvidia-ml-py",
+  "openai",
+  "orjson",
+  "packaging",
+  "partial_json_parser",
+  "pillow<13",
+  "prometheus-client>=0.20.0",
+  "protobuf",
+  "psutil",
+  "pybase64",
+  "pydantic",
+  "python-multipart",
+  "pyzmq>=25.1.2",
+  "regex",
+  "requests",
+  "scipy",
+  "sentencepiece",
+  "setproctitle",
+  "tiktoken",
+  "tokenizers",
+  "tqdm",
+  "transformers",
+  "uvicorn>=0.30",
+  "uvloop",
+  "watchfiles",
+  "xxhash",
+  "zstandard",
+]
+
+[project.urls]
+"Homepage" = "https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090"
+"Upstream SGLang" = "https://github.com/sgl-project/sglang"
+
+[project.scripts]
+sglang = "sglang.cli.main:main"
+sglang-qwen4-4090 = "sglang.srt.layers.sm89_qwen4_ext.cli:main"
+sglang-qwen4-check-env = "sglang.srt.layers.sm89_qwen4_ext.check_env:main"
+sglang-qwen4-build-ext = "sglang.srt.layers.sm89_qwen4_ext.build:main"
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["sglang*"]
+
+[tool.setuptools.package-data]
+"sglang" = [
+  "cli/_commands/*.json",
+  "srt/**/*",
+  "kernels/**/*",
+  "srt/layers/sm89_qwen4_ext/csrc/*.cu",
+  "srt/layers/sm89_qwen4_ext/lib/*.so",
+]

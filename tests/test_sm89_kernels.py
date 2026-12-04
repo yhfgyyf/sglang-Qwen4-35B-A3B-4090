@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Unit parity + CUDA Graph changed-input replay tests for all SM89 Qwen4 kernels."""
+
+from __future__ import annotations
+
+import math
+import torch
+import torch.nn.functional as F
+
+from sglang.srt.layers.sm89_qwen4_ext import load_sm89_ext
+
+
+def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
+    return F.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0).item()
+
+
+def test_dense_and_lmhead():
+    p4 = load_sm89_ext("p4")
+    p5 = load_sm89_ext("p5")
+    assert p4 is not None and p5 is not None
+    x = torch.randn(8, 2048, dtype=torch.bfloat16, device="cuda") * 0.2
+    w_bf16 = torch.randn(4096, 2048, dtype=torch.bfloat16, device="cuda") * 0.1
+    ws = w_bf16.abs().amax(dim=1).float().clamp(min=1e-6) / 448.0
+    w_fp8 = (w_bf16.float() / ws[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    ref = F.linear(x.float(), w_fp8.float() * ws[:, None]).to(torch.bfloat16)
+
+    o4 = p4.dense_decode_tc_pc(x, w_fp8, ws, None)
+    o5 = p5.dense_decode_tc_pc_v2(x, w_fp8, ws, None)
+    assert _cos(o4, ref) > 0.9999 and _cos(o5, ref) > 0.9999
+    print(f"[PASS] Dense TC PC (p4={_cos(o4, ref):.6f}, p5_v2={_cos(o5, ref):.6f})")
+
+
+def test_moe_v5():
+    p1 = load_sm89_ext("p1")
+    p5 = load_sm89_ext("p5")
+    assert p1 is not None and p5 is not None
+    x = torch.randn(8, 2048, dtype=torch.bfloat16, device="cuda") * 0.2
+    w13 = torch.randint(0, 120, (256, 1024, 2048), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+    w2 = torch.randint(0, 120, (256, 2048, 512), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+    s13 = torch.full((256, 8, 16), 0.01, dtype=torch.float32, device="cuda")
+    s2 = torch.full((256, 16, 4), 0.01, dtype=torch.float32, device="cuda")
+    tids = torch.randint(0, 40, (8, 8), dtype=torch.int32, device="cuda")
+    twts = torch.full((8, 8), 0.125, dtype=torch.float32, device="cuda")
+    ref = p1.moe_decode_gemv_small_m(x, w13, s13, w2, s2, twts, tids)
+    out = p5.moe_decode_v5(x, w13, s13, w2, s2, twts, tids)
+    c = _cos(out, ref)
+    assert c > 0.9999
+    print(f"[PASS] MoE Decode v5 parallel-scan (cos={c:.6f})")
+
+
+def test_dflash_splitkv_and_silu_quant():
+    p6 = load_sm89_ext("p6_dec")
+    assert p6 is not None
+    # 1. DFlash2 Split-KV BF16 with int64 qo_indptr & kv_indices
+    B, QL, L = 1, 8, 2048
+    q = torch.randn(B * QL, 16, 128, dtype=torch.bfloat16, device="cuda") * 0.2
+    ke = torch.randn(B * QL, 2, 128, dtype=torch.bfloat16, device="cuda") * 0.2
+    ve = torch.randn(B * QL, 2, 128, dtype=torch.bfloat16, device="cuda") * 0.2
+    kb = torch.randn(4096, 2, 128, dtype=torch.bfloat16, device="cuda") * 0.2
+    vb = torch.randn(4096, 2, 128, dtype=torch.bfloat16, device="cuda") * 0.2
+    qo = torch.tensor([0, QL], dtype=torch.int64, device="cuda")
+    kvp = torch.tensor([0, L], dtype=torch.int32, device="cuda")
+    kvi = torch.randperm(4096, dtype=torch.int64, device="cuda")[:L].contiguous()
+    out = torch.empty_like(q)
+    scale = 1.0 / math.sqrt(128.0)
+    p6.dflash_draft_splitkv_bf16(q, ke, ve, out, kb, vb, qo, kvp, kvi, scale, 2047, True)
+
+    k_full = torch.cat([kb[kvi], ke], dim=0).repeat_interleave(8, dim=1)
+    v_full = torch.cat([vb[kvi], ve], dim=0).repeat_interleave(8, dim=1)
+    scores = torch.einsum("qhd,khd->hqk", q.float(), k_full.float()) * scale
+    q_pos = torch.arange(L, L + QL, device="cuda")[:, None]
+    k_pos = torch.arange(L + QL, device="cuda")[None, :]
+    mask = (k_pos <= q_pos) & (q_pos <= k_pos + 2047)
+    ref = torch.einsum("hqk,khd->qhd", torch.softmax(scores.masked_fill(~mask[None], float("-inf")), dim=-1), v_full.float()).to(torch.bfloat16)
+    c1 = _cos(out, ref)
+    assert c1 > 0.9999
+
+    # 2. Fused silu_mul_quant_fp8_g128
+    c1_in = torch.randn(4096, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
+    q_fp8, q_s = p6.silu_mul_quant_fp8_g128(c1_in)
+    ref_mid = F.silu(c1_in[:, :512].float()) * c1_in[:, 512:].float()
+    deq = (q_fp8.float().view(4096, 4, 128) * q_s[:, :, None]).view(4096, 512)
+    c2 = _cos(deq, ref_mid)
+    assert c2 > 0.9998
+    print(f"[PASS] DFlash Split-KV (cos={c1:.6f}) & Fused SiLU-FP8 (cos={c2:.6f})")
+
+
+def test_p7_qsa_and_hc_v4_cuda_graph():
+    p2 = load_sm89_ext("p2")
+    p6 = load_sm89_ext("p6_dec")
+    p7 = load_sm89_ext("p7_turbo")
+    assert p2 is not None and p6 is not None and p7 is not None
+
+    # QSA NVFP4 TC Split-KV + CUDA Graph changed-input replay
+    n_slots = 4096
+    kc = torch.randint(0, 255, (n_slots, 2, 128), dtype=torch.uint8, device="cuda")
+    ks = torch.randint(1, 120, (n_slots, 2, 16), dtype=torch.uint8, device="cuda")
+    vc = torch.randint(0, 255, (n_slots, 2, 128), dtype=torch.uint8, device="cuda")
+    vs = torch.randint(1, 120, (n_slots, 2, 16), dtype=torch.uint8, device="cuda")
+    r2t = torch.arange(n_slots, dtype=torch.int32, device="cuda").unsqueeze(0).contiguous()
+    q = torch.randn(8, 16, 256, dtype=torch.bfloat16, device="cuda") * 0.2
+    req = torch.zeros(8, dtype=torch.int32, device="cuda")
+    kvl = torch.full((8,), 4000, dtype=torch.int32, device="cuda")
+    tk = torch.randint(0, 3900, (8, 2048), dtype=torch.int32, device="cuda")
+
+    ref_q = p2.qsa_decode_nvfp4(q, kc, ks, vc, vs, r2t, req, tk, kvl, 1.0 / 16.0, 0, 0, 0, 0, n_slots)
+    out_q = p7.qsa_decode_nvfp4_tc_split(q, kc, ks, vc, vs, r2t, req, tk, kvl, 1.0 / 16.0, 0, 0, 0, 0, n_slots, 0)
+    cq = _cos(out_q, ref_q)
+    assert cq > 0.9999
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        og = p7.qsa_decode_nvfp4_tc_split(q, kc, ks, vc, vs, r2t, req, tk, kvl, 1.0 / 16.0, 0, 0, 0, 0, n_slots, 0)
+    q.copy_(torch.randn_like(q) * 0.2)
+    tk.copy_(torch.randint(0, 3900, (8, 2048), dtype=torch.int32, device="cuda"))
+    g.replay()
+    assert torch.equal(og, p7.qsa_decode_nvfp4_tc_split(q, kc, ks, vc, vs, r2t, req, tk, kvl, 1.0 / 16.0, 0, 0, 0, 0, n_slots, 0))
+
+    # HC Mix v4 512-CTA + CUDA Graph changed-input replay
+    x = torch.randn(8, 8192, dtype=torch.bfloat16, device="cuda") * 0.2
+    wd = torch.randint(0, 120, (256, 8192), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+    wsd = torch.full((256,), 0.01, dtype=torch.float32, device="cuda")
+    wu = torch.randint(0, 120, (8192, 256), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+    wsu = torch.full((8192,), 0.01, dtype=torch.float32, device="cuda")
+    ref_h = p6.hc_mix_fp8_tc_small_m_v2(x, wd, wsd, wu, wsu)
+    out_h = p7.hc_mix_fp8_tc_small_m_v4(x, wd, wsd, wu, wsu, 0)
+    ch = _cos(out_h, ref_h)
+    assert ch > 0.99999
+
+    g2 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g2):
+        oh = p7.hc_mix_fp8_tc_small_m_v4(x, wd, wsd, wu, wsu, 0)
+    x.copy_(torch.randn_like(x) * 0.2)
+    g2.replay()
+    assert torch.equal(oh, p7.hc_mix_fp8_tc_small_m_v4(x, wd, wsd, wu, wsu, 0))
+    print(f"[PASS] P7 QSA TC Split-KV (cos={cq:.6f}, CG bit-exact) & HC v4 512-CTA (cos={ch:.6f}, CG bit-exact)")
+
+
+if __name__ == "__main__":
+    torch.manual_seed(0)
+    test_dense_and_lmhead()
+    test_moe_v5()
+    test_dflash_splitkv_and_silu_quant()
+    test_p7_qsa_and_hc_v4_cuda_graph()
+    print("ALL SM89 KERNEL TESTS PASSED!")
