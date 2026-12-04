@@ -183,6 +183,68 @@ def test_p8_bf16_lt_and_flashqla_gdn():
     print(f"[PASS] P8 BF16-LT (max_err={(out-ref).abs().max().item():.5f}) & FlashQLA-GDN (O cos={co:.6f}, S cos={cs:.6f})")
 
 
+def test_nvfp4_hicache_roundtrip():
+    from sglang.srt.mem_cache.device_pool_info import (
+        KVBufferLayout,
+        KVBuffers,
+        KVScaleBuffers,
+        KVScaleLayout,
+        MHABufferInfo,
+    )
+    from sglang.srt.mem_cache.pool_host.mha import get_mha_host_pool_cls
+
+    num_layers, page_size, dev_pages = 10, 64, 32
+    num_slots, H, D_packed, D_sf = dev_pages * page_size, 2, 128, 16
+    k_bufs = [torch.randint(0, 256, (num_slots, H, D_packed), dtype=torch.uint8, device="cuda") for _ in range(num_layers)]
+    v_bufs = [torch.randint(0, 256, (num_slots, H, D_packed), dtype=torch.uint8, device="cuda") for _ in range(num_layers)]
+    ks_bufs = [torch.randint(0, 256, (num_slots, H, D_sf), dtype=torch.uint8, device="cuda") for _ in range(num_layers)]
+    vs_bufs = [torch.randint(0, 256, (num_slots, H, D_sf), dtype=torch.uint8, device="cuda") for _ in range(num_layers)]
+    info = MHABufferInfo(
+        buffers=KVBuffers(
+            k=tuple(k_bufs),
+            v=tuple(v_bufs),
+            k_data_ptrs=torch.tensor([b.data_ptr() for b in k_bufs], dtype=torch.uint64, device="cuda"),
+            v_data_ptrs=torch.tensor([b.data_ptr() for b in v_bufs], dtype=torch.uint64, device="cuda"),
+            layout=KVBufferLayout.NHD,
+        ),
+        page_size=page_size,
+        head_num=H,
+        head_dim=D_packed,
+        v_head_dim=D_packed,
+        dtype=torch.uint8,
+        device=torch.device("cuda:0"),
+        scales=KVScaleBuffers(k=tuple(ks_bufs), v=tuple(vs_bufs), layout=KVScaleLayout.TOKEN),
+    )
+    host_pool = get_mha_host_pool_cls(info)(
+        info,
+        host_to_device_ratio=2.0,
+        host_size=0,
+        page_size=page_size,
+        layout="page_first",
+        pin_memory=True,
+        device="cpu",
+        device_capacity_tokens=num_slots - page_size,
+        start_layer=0,
+        end_layer=num_layers,
+    )
+    dev_idx = torch.cat([torch.arange(p * page_size, (p + 1) * page_size, dtype=torch.int64, device="cuda") for p in (3, 7, 15, 29)])
+    host_idx = torch.cat([torch.arange(p * page_size, (p + 1) * page_size, dtype=torch.int64, device="cpu") for p in (1, 5, 10, 20)])
+    gt = [(k_bufs[l][dev_idx].clone(), v_bufs[l][dev_idx].clone(), ks_bufs[l][dev_idx].clone(), vs_bufs[l][dev_idx].clone()) for l in range(num_layers)]
+    host_pool.backup_from_device_all_layer(None, host_idx, dev_idx, io_backend="kernel")
+    torch.cuda.synchronize()
+    dst_idx = torch.cat([torch.arange(p * page_size, (p + 1) * page_size, dtype=torch.int64, device="cuda") for p in (2, 8, 12, 25)])
+    for l in range(num_layers):
+        k_bufs[l][dst_idx] = v_bufs[l][dst_idx] = ks_bufs[l][dst_idx] = vs_bufs[l][dst_idx] = 0
+        host_pool.load_to_device_per_layer(None, host_idx.cuda(), dst_idx, l, io_backend="kernel")
+    torch.cuda.synchronize()
+    for l in range(num_layers):
+        gk, gv, gks, gvs = gt[l]
+        assert torch.equal(k_bufs[l][dst_idx], gk) and torch.equal(v_bufs[l][dst_idx], gv)
+        assert torch.equal(ks_bufs[l][dst_idx], gks) and torch.equal(vs_bufs[l][dst_idx], gvs)
+    host_pool.destroy()
+    print("[PASS] NVFP4 (fp4_e4m3_block16 + TOKEN scales) HiCache GPU<->Host bit-exact roundtrip")
+
+
 if __name__ == "__main__":
     torch.manual_seed(0)
     test_dense_and_lmhead()
@@ -190,4 +252,5 @@ if __name__ == "__main__":
     test_dflash_splitkv_and_silu_quant()
     test_p7_qsa_and_hc_v4_cuda_graph()
     test_p8_bf16_lt_and_flashqla_gdn()
+    test_nvfp4_hicache_roundtrip()
     print("ALL SM89 KERNEL TESTS PASSED!")

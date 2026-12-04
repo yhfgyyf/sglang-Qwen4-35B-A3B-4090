@@ -7,7 +7,7 @@
 
 **English** | **[中文](README_zh.md)**
 
-Extreme-performance fork of [**SGLang**](https://github.com/sgl-project/sglang) (day-0 Qwen4 commit `b69214f35`) built for serving **`Qwen4-35B-A3B-FP8`** (text + native BF16 multimodal vision, **zero online target-weight quantization**) on a **single RTX 4090 48GB (`sm_89`)** with full 256-expert GPU residency, custom SM89 CUDA kernels, **DFlash2-FP8** speculative decoding, and native **NVFP4 dual-tier KV cache (`1.53M` total context)**.
+Extreme-performance fork of [**SGLang**](https://github.com/sgl-project/sglang) (day-0 Qwen4 commit `b69214f35`) built for serving **`Qwen4-35B-A3B-FP8`** (text + native BF16 multimodal vision, **zero online target-weight quantization**) on a **single RTX 4090 48GB (`sm_89`)** with full 256-expert GPU residency, custom SM89 CUDA kernels, **DFlash2-FP8** speculative decoding, and native **NVFP4 + QSA + Mamba Unified Radix Prefix Cache & Memory HiCache (`1.64M` L1+L2 context)**.
 
 ---
 
@@ -15,12 +15,13 @@ Extreme-performance fork of [**SGLang**](https://github.com/sgl-project/sglang) 
 
 | Workload | Baseline SGLang | **This Repo (Native Weights)** | Speedup |
 |---|---:|---:|---:|
-| **Single-Conc Prefill** (20K–29K real logs) | `1,950 tok/s` | **`20,140 tok/s`** (peak `20,433 tok/s`, **0% target quantization**) | **10.3×** |
-| **Single-Conc Decode (B=1)** | `33.5 tok/s` | **`203.1 tok/s`** avg on 20K–29K logs (`14.0 ms/step`, up to `389.6 tok/s`) | **6.1–11.6×** |
+| **Single-Conc Prefill** (20K–48K cold) | `1,950 tok/s` | **`20,140 tok/s`** (peak `20,733 tok/s`, **0% target quantization**) | **10.3×** |
+| **Prefix Cache TTFT** (48.5K prompt) | `~24.8 s` (cold) | **`47.5 ms`** L1 GPU hit / **`70.1 ms`** L2 RAM HiCache reload | **36–53× vs cold** |
+| **Single-Conc Decode (B=1)** | `33.5 tok/s` | **`203.1 tok/s`** avg (`14.0 ms/step`, up to `380–530 tok/s` high accept) | **6.1–15.8×** |
 | **10-Conc Sustained Decode (B=10)** | `~123 tok/s` | **`664–860+ tok/s`** (`39.2 ms/step` full CUDA Graph) | **5.4–7.0×+** |
-| **Total KV Cache Context** | `1.05M` (with expert swapping) | **`1,528,192 tokens`** (`480K` hot GPU NVFP4 + `1.05M` lazy-pinned host UVA, `0 B` pinned at boot) | **Zero swap** |
+| **Prefix Cache L1+L2 Capacity** | `1.05M` (with expert swap) | **`1,644,864 tokens`** (`329K` GPU HBM NVFP4 + `1.32M` RAM HiCache + `241` Mamba states) | **Zero swap** |
 
-Key optimizations: zero `paged_experts` PCIe swapping (all 256 experts on GPU), 100% untouched checkpoint weights (no startup quantization of dense/visual/HC/`lm_head`), Decode/Verify/Draft full CUDA Graphs (`98.2%–99.1%` GPU busy), 11 zero-spill SM89 CUDA extensions — including unlocked-4090 large-tile `256×128` BF16 `cuBLASLt` GEMM (`L2 94%→70%`, `TC 61%→91–95%`), SM89 port of [**QwenLM/FlashQLA**](https://github.com/QwenLM/FlashQLA) fused GDN chunked prefill (`2.60×` vs FLA Triton), zero-spill FP32-accum `moe_decode_v5` (`93.9%` DRAM), `qsa_decode_nvfp4_tc_split`, `dflash_draft_splitkv_bf16`, fused `silu_mul_quant_fp8_g128`, and `DFlashDraftKVRing`.
+Key optimizations: zero `paged_experts` PCIe swapping (all 256 experts on GPU), 100% untouched checkpoint weights (no startup quantization of dense/visual/HC/`lm_head`), native **NVFP4 (`fp4_e4m3_block16` + block scales) + QSA Indexer + Mamba Unified Radix Prefix Cache & Memory HiCache**, Decode/Verify/Draft full CUDA Graphs (`98.2%–99.1%` GPU busy), 11 zero-spill SM89 CUDA extensions — including unlocked-4090 large-tile `256×128` BF16 `cuBLASLt` GEMM (`L2 94%→70%`, `TC 61%→91–95%`), SM89 port of [**QwenLM/FlashQLA**](https://github.com/QwenLM/FlashQLA) fused GDN chunked prefill (`2.60×` vs FLA Triton), zero-spill FP32-accum `moe_decode_v5` (`93.9%` DRAM), `qsa_decode_nvfp4_tc_split`, `dflash_draft_splitkv_bf16`, fused `silu_mul_quant_fp8_g128`, and `DFlashDraftKVRing`.
 
 ---
 

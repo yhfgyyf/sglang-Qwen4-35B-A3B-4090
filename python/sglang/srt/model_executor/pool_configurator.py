@@ -857,6 +857,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         available_bytes = max(available_bytes - self._fixed_overhead_bytes, 0)
         if (
             os.environ.get("SGLANG_QSA_LAZY_HOST_KV", "0") == "1"
+            and not get_memory().enable_hierarchical_cache
             and self.kv_cache_dtype_str == "fp4_e4m3_block16"
             and self._qsa_indexer_cell_size > 0
             and self._cell_size > 0
@@ -890,6 +891,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         if (
             self._lazy_host_gpu_tokens is not None
             and os.environ.get("SGLANG_QSA_LAZY_HOST_KV", "0") == "1"
+            and not get_memory().enable_hierarchical_cache
             and self.kv_cache_dtype_str == "fp4_e4m3_block16"
             and self._qsa_indexer_cell_size > 0
         ):

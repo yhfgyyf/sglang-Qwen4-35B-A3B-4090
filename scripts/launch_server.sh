@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Optimized single RTX 4090 48GB launcher for Qwen4-35B-A3B-FP8 + DFlash2-FP8 + NVFP4 1.53M Dual-Tier KV
+# Optimized single RTX 4090 48GB launcher for Qwen4-35B-A3B-FP8 + DFlash2-FP8 + NVFP4 Radix Prefix Cache & Memory HiCache
 set -euo pipefail
 
 MODEL_PATH="${MODEL_PATH:-/path/to/Qwen4-35B-A3B-FP8}"
@@ -9,6 +9,8 @@ PORT="${PORT:-30000}"
 MEM_FRAC="${MEM_FRAC:-0.94}"
 CHUNK_SIZE="${CHUNK_SIZE:-8192}"
 MAX_REQS="${MAX_REQS:-10}"
+MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-48}"
+HICACHE_RATIO="${HICACHE_RATIO:-4.0}"
 HOST_KV_SLOTS="${HOST_KV_SLOTS:-1048576}"
 
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
@@ -21,7 +23,7 @@ export SGLANG_QWEN4_SM89_MOE="${SGLANG_QWEN4_SM89_MOE:-1}"
 export SGLANG_QWEN4_SM89_MOE_V5="${SGLANG_QWEN4_SM89_MOE_V5:-1}"
 export SGLANG_QWEN4_SM89_QSA="${SGLANG_QWEN4_SM89_QSA:-1}"
 export SGLANG_QWEN4_SM89_QSA_TC_DEC="${SGLANG_QWEN4_SM89_QSA_TC_DEC:-1}"
-export SGLANG_QSA_LAZY_HOST_KV="${SGLANG_QSA_LAZY_HOST_KV:-1}"
+export SGLANG_QSA_LAZY_HOST_KV="${SGLANG_QSA_LAZY_HOST_KV:-0}"
 export SGLANG_QSA_HOST_KV_SLOTS="${HOST_KV_SLOTS}"
 export SGLANG_ENABLE_DFLASH_DRAFT_KV_RING="${SGLANG_ENABLE_DFLASH_DRAFT_KV_RING:-1}"
 export SGLANG_QWEN4_SM89_HC="${SGLANG_QWEN4_SM89_HC:-1}"
@@ -61,8 +63,14 @@ exec python3 -m sglang.launch_server \
   --ple-offload-backend pinned \
   --mem-fraction-static "${MEM_FRAC}" \
   --chunked-prefill-size "${CHUNK_SIZE}" \
-  --disable-radix-cache \
-  --max-mamba-cache-size "${MAX_REQS}" \
+  --mamba-radix-cache-strategy extra_buffer_lazy \
+  --max-mamba-cache-size "${MAX_MAMBA_CACHE_SIZE}" \
+  --enable-hierarchical-cache \
+  --hicache-ratio "${HICACHE_RATIO}" \
+  --hicache-size 0 \
+  --hicache-write-policy write_through \
+  --hicache-mem-layout page_first \
+  --hicache-io-backend kernel \
   --cuda-graph-backend-prefill disabled \
   --cuda-graph-backend-decode full \
   --cuda-graph-bs-decode 1 2 4 6 8 10 \

@@ -116,7 +116,6 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         cfg.attn_cp_size > 1
         or cfg.enable_nvidia_megakernel
         or cfg.disaggregation_mode != "null"
-        or cfg.enable_hierarchical_cache
         or cfg.enable_lmcache
     )
     draft_kv_cache_dtype = cfg.speculative_draft_kv_cache_dtype

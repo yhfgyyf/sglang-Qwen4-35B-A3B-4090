@@ -67,15 +67,28 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
             buffer_info.scales is not None
             and buffer_info.scales.layout == KVScaleLayout.MXFP8_INTERLEAVED
         )
-        if not interleaved:
+        token_scaled = (
+            buffer_info.scales is not None
+            and buffer_info.scales.layout == KVScaleLayout.TOKEN
+        )
+        if not (interleaved or token_scaled):
             raise NotImplementedError(
-                "MXFP8 KV host pool requires the interleaved (page_size=128) scale layout."
+                "Block-scaled KV host pool requires MXFP8_INTERLEAVED or TOKEN scale layout."
             )
+        self._token_scale_layout = token_scaled
         k_scales = buffer_info.scales.k
         v_scales = buffer_info.scales.v
         # HostKVCache calls get_size_per_token during base initialization.
-        self.k_sf_page_bytes = k_scales[0][0].numel()
-        self.v_sf_page_bytes = v_scales[0][0].numel()
+        if token_scaled:
+            self.k_sf_page_bytes = (
+                page_size * k_scales[0][0].numel() * k_scales[0].element_size()
+            )
+            self.v_sf_page_bytes = (
+                page_size * v_scales[0][0].numel() * v_scales[0].element_size()
+            )
+        else:
+            self.k_sf_page_bytes = k_scales[0][0].numel() * k_scales[0].element_size()
+            self.v_sf_page_bytes = v_scales[0][0].numel() * v_scales[0].element_size()
         self.k_scale_host: torch.Tensor | None = None
         self.v_scale_host: torch.Tensor | None = None
         super().__init__(
@@ -144,13 +157,23 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
         self.k_scale_host_layers = list(self.k_scale_host.transpose(0, 1))
         self.v_scale_host_layers = list(self.v_scale_host.transpose(0, 1))
 
-        # Device: each layer's interleaved scale tensor as [page, bytes] rows.
-        self.k_scale_device_rows = [
-            buf.view(torch.uint8).reshape(buf.shape[0], -1) for buf in k_scales
-        ]
-        self.v_scale_device_rows = [
-            buf.view(torch.uint8).reshape(buf.shape[0], -1) for buf in v_scales
-        ]
+        # Device: each layer's scale tensor as [page, bytes] rows.
+        if self._token_scale_layout:
+            self.k_scale_device_rows = [
+                buf.view(torch.uint8).reshape(buf.shape[0] // self.page_size, -1)
+                for buf in k_scales
+            ]
+            self.v_scale_device_rows = [
+                buf.view(torch.uint8).reshape(buf.shape[0] // self.page_size, -1)
+                for buf in v_scales
+            ]
+        else:
+            self.k_scale_device_rows = [
+                buf.view(torch.uint8).reshape(buf.shape[0], -1) for buf in k_scales
+            ]
+            self.v_scale_device_rows = [
+                buf.view(torch.uint8).reshape(buf.shape[0], -1) for buf in v_scales
+            ]
         self.k_scale_device_ptrs = torch.tensor(
             [rows.data_ptr() for rows in self.k_scale_device_rows],
             dtype=torch.uint64,

@@ -14,7 +14,7 @@ DEFAULT_SM89_ENV: dict[str, str] = {
     "SGLANG_QWEN4_SM89_MOE_V5": "1",
     "SGLANG_QWEN4_SM89_QSA": "1",
     "SGLANG_QWEN4_SM89_QSA_TC_DEC": "1",
-    "SGLANG_QSA_LAZY_HOST_KV": "1",
+    "SGLANG_QSA_LAZY_HOST_KV": "0",
     "SGLANG_QSA_HOST_KV_SLOTS": "1048576",
     "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING": "1",
     "SGLANG_QWEN4_SM89_HC": "1",
@@ -40,7 +40,7 @@ DEFAULT_SM89_ENV: dict[str, str] = {
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sglang-qwen4-4090",
-        description="Launch Qwen4-35B-A3B-FP8 on RTX 4090 48GB with SM89 P1-P8 + DFlash2-FP8 + NVFP4 1.53M Dual-Tier KV.",
+        description="Launch Qwen4-35B-A3B-FP8 on RTX 4090 48GB with SM89 P1-P8 + DFlash2-FP8 + NVFP4 Radix Prefix Cache & Memory HiCache (1.64M L1+L2).",
     )
     parser.add_argument("--model-path", required=True, help="Path to Qwen4-35B-A3B-FP8 weights")
     parser.add_argument("--draft-model-path", required=True, help="Path to Qwen4-35B-A3B-Dflash2-FP8 weights")
@@ -50,8 +50,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mem-fraction-static", type=float, default=0.94)
     parser.add_argument("--chunked-prefill-size", type=int, default=8192)
     parser.add_argument("--max-running-requests", type=int, default=10)
+    parser.add_argument("--max-mamba-cache-size", type=int, default=48, help="GPU Mamba state slots (>= 4 * max_running_requests for extra_buffer_lazy)")
+    parser.add_argument("--hicache-ratio", type=float, default=4.0, help="Host RAM HiCache size ratio vs GPU KV/Mamba (0 to disable HiCache)")
     parser.add_argument("--context-length", type=int, default=1048576)
-    parser.add_argument("--host-kv-slots", type=int, default=1048576, help="Lazy-pinned host UVA cold NVFP4 KV slots")
+    parser.add_argument("--host-kv-slots", type=int, default=1048576, help="Lazy-pinned host UVA cold NVFP4 KV slots (when HiCache is disabled)")
     args, extra_args = parser.parse_known_args(argv)
 
     env = os.environ.copy()
@@ -59,6 +61,29 @@ def main(argv: list[str] | None = None) -> int:
         env.setdefault(k, v)
     env["SGLANG_QSA_HOST_KV_SLOTS"] = str(args.host_kv_slots)
     env.setdefault("CUDA_HOME", "/usr/local/cuda")
+
+    cache_args: list[str] = [
+        "--mamba-radix-cache-strategy",
+        "extra_buffer_lazy",
+        "--max-mamba-cache-size",
+        str(args.max_mamba_cache_size),
+    ]
+    if args.hicache_ratio > 0:
+        cache_args.extend(
+            [
+                "--enable-hierarchical-cache",
+                "--hicache-ratio",
+                str(args.hicache_ratio),
+                "--hicache-size",
+                "0",
+                "--hicache-write-policy",
+                "write_through",
+                "--hicache-mem-layout",
+                "page_first",
+                "--hicache-io-backend",
+                "kernel",
+            ]
+        )
 
     cmd = [
         sys.executable,
@@ -96,9 +121,7 @@ def main(argv: list[str] | None = None) -> int:
         str(args.mem_fraction_static),
         "--chunked-prefill-size",
         str(args.chunked_prefill_size),
-        "--disable-radix-cache",
-        "--max-mamba-cache-size",
-        str(args.max_running_requests),
+        *cache_args,
         "--cuda-graph-backend-prefill",
         "disabled",
         "--cuda-graph-backend-decode",
