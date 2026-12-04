@@ -19,9 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-Upstream Notice:
-This repository is forked from SGLang (https://github.com/sgl-project/sglang,
-Apache License 2.0) and extends it with custom SM89 CUDA kernels, native NVFP4
-dual-tier KV cache support, and DFlash2 FP8 optimizations for RTX 4090 48GB.
