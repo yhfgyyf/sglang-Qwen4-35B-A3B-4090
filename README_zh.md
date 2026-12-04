@@ -2,6 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/yhfgyyf/sglang-Qwen4-35B-A3B-4090)](https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases)
+[![HuggingFace DFlash2-FP8](https://img.shields.io/badge/HuggingFace-DFlash2--FP8-yellow.svg)](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8)
 [![ModelScope DFlash2-FP8](https://img.shields.io/badge/ModelScope-DFlash2--FP8-purple.svg)](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8)
 
 **[English](README.md)** | **中文**
@@ -42,7 +43,7 @@ sglang-qwen4-check-env
 | 权重名称 | ModelScope | HuggingFace |
 |---|---|---|
 | **Qwen4-35B-A3B-FP8**（主模型） | [Qwen/Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) |
-| **Qwen4-35B-A3B-Dflash2-FP8**（推荐草稿模型，534 MB） | [yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | 由 [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 高精度量化 |
+| **Qwen4-35B-A3B-Dflash2-FP8**（推荐草稿模型，534 MB） | [yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | [yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) |
 | **Qwen4-35B-A3B-Dflash2**（原版 BF16，790 MB） | [RadixArk/Qwen4-35B-A3B-Dflash2](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) |
 
 ModelScope 一键下载：
@@ -67,8 +68,8 @@ conda create -n qwen4 python=3.12 -y && conda activate qwen4
 # 安装与本地 CUDA 匹配的 PyTorch / Triton / sglang-kernel
 pip install torch triton sglang-kernel transformers
 
-# 安装 Release whl 包（内置预编译 SM89 .so 算子，跨版本自动 JIT 回退编译）
-pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v1.0.0/sglang_qwen4_4090-1.0.0-py3-none-any.whl
+# 安装 Release whl 包（Python 3.12 + CUDA 13.0，内置预编译 SM89 .so 算子，跨版本自动 JIT 回退编译）
+pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v1.0.0/sglang_qwen4_4090_cu130-1.0.0-cp312-cp312-linux_x86_64.whl
 ```
 
 ### 方式 B：从源码安装
