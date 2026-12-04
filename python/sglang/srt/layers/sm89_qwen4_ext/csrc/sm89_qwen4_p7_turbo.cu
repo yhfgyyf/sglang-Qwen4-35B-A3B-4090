@@ -34,6 +34,15 @@ __device__ __forceinline__ float fast_sigmoid(float x) {
     return 1.0f / (1.0f + __expf(-x));
 }
 
+__device__ __forceinline__ float clamp_f16(float v) {
+    return fminf(fmaxf(v, -65504.0f), 65504.0f);
+}
+
+__device__ __forceinline__ __half2 bf162_to_half2_clamped(__nv_bfloat162 b) {
+    float2 f = __bfloat1622float2(b);
+    return __floats2half2_rn(clamp_f16(f.x), clamp_f16(f.y));
+}
+
 __device__ __forceinline__ float fast_silu(float x) {
     return x / (1.0f + __expf(-x));
 }
@@ -238,8 +247,8 @@ sm89_qsa_decode_nvfp4_tc_split_kernel(
             float2 f0 = __bfloat1622float2(b2[0]);
             float2 f1 = __bfloat1622float2(b2[1]);
             __half2 h2[2] = {
-                __floats2half2_rn(f0.x * scale_log2e, f0.y * scale_log2e),
-                __floats2half2_rn(f1.x * scale_log2e, f1.y * scale_log2e)
+                __floats2half2_rn(clamp_f16(f0.x * scale_log2e), clamp_f16(f0.y * scale_log2e)),
+                __floats2half2_rn(clamp_f16(f1.x * scale_log2e), clamp_f16(f1.y * scale_log2e))
             };
             *reinterpret_cast<uint2*>(&my_sKV[q_h][d4]) = *reinterpret_cast<const uint2*>(h2);
         }
@@ -680,7 +689,7 @@ sm89_hc_mix_down_p7_kernel(
             const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
             __half2 hh[4];
 #pragma unroll
-            for (int q = 0; q < 4; ++q) hh[q] = __float22half2_rn(__bfloat1622float2(b2[q]));
+            for (int q = 0; q < 4; ++q) hh[q] = bf162_to_half2_clamped(b2[q]);
             *reinterpret_cast<uint4*>(&s_x[st][x_r][x_swz]) = *reinterpret_cast<const uint4*>(hh);
         } else {
             *reinterpret_cast<uint4*>(&s_x[st][x_r][x_swz]) = make_uint4(0u, 0u, 0u, 0u);
@@ -730,6 +739,7 @@ sm89_hc_mix_down_p7_kernel(
             asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                          : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
         }
+        if (i + 1 < TILES) __syncthreads();
     }
 
     s_red[warp_id][r0][tid_g * 2] = d0; s_red[warp_id][r0][tid_g * 2 + 1] = d1;
@@ -794,7 +804,7 @@ sm89_hc_mix_up_fuse_p7_kernel(
                 float sum = 0.0f;
 #pragma unroll
                 for (int sk = 0; sk < SK; ++sk) sum += __ldg(PartOut + (sk * M + m) * R + r);
-                val = __float2half_rn(fast_silu(sum * wsd));
+                val = __float2half_rn(clamp_f16(fast_silu(sum * wsd)));
             }
             s_h[m][(ch ^ (m & 7)) * 8 + off] = val;
         }
@@ -919,7 +929,7 @@ sm89_hc_reduce_silu_p7_kernel(
         float sum = 0.0f;
 #pragma unroll
         for (int sk = 0; sk < SK; ++sk) sum += __ldg(PartOut + (sk * M + m) * R + r);
-        val = __float2half_rn(fast_silu(sum * wsd));
+        val = __float2half_rn(clamp_f16(fast_silu(sum * wsd)));
     }
     H_f16[m * R + r] = val;
 }

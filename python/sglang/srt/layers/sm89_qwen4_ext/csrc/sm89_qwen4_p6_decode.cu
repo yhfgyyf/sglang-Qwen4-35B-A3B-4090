@@ -470,6 +470,7 @@ sm89_dflash_splitkv_stage1_kernel(
                 );
             }
         }
+        if (tile + 1 < n_tiles) __syncthreads();
     }
 
     // Write normalized PartO + PartLSE (base-2 log!)
@@ -777,20 +778,25 @@ sm89_moe_gemv_w13_p6_kernel(
             }
             for (int j = 0; j < n_tok; ++j) {
                 const __half2* x2 = reinterpret_cast<const __half2*>(sX + j * H + k_base);
-                __half2 sg = __float2half2_rn(0.0f), su = __float2half2_rn(0.0f);
+                float sg0 = 0.0f, sg1 = 0.0f, su0 = 0.0f, su1 = 0.0f;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    __half2 xv = x2[i];
-                    sg = __hfma2(fg[i], xv, sg);
-                    su = __hfma2(fu[i], xv, su);
+                    float2 fx = __half22float2(x2[i]);
+                    float2 ffg = __half22float2(fg[i]);
+                    float2 ffu = __half22float2(fu[i]);
+                    sg0 = fmaf(ffg.x, fx.x, sg0);
+                    sg1 = fmaf(ffg.y, fx.y, sg1);
+                    su0 = fmaf(ffu.x, fx.x, su0);
+                    su1 = fmaf(ffu.y, fx.y, su1);
                 }
-                acc_g[j] = fmaf(__half2float(sg.x) + __half2float(sg.y), wgs, acc_g[j]);
-                acc_u[j] = fmaf(__half2float(su.x) + __half2float(su.y), wus, acc_u[j]);
+                acc_g[j] = fmaf(sg0 + sg1, wgs, acc_g[j]);
+                acc_u[j] = fmaf(su0 + su1, wus, acc_u[j]);
             }
         }
         for (int j = 0; j < n_tok; ++j) {
             float vg = warp_sum_f32(acc_g[j]), vu = warp_sum_f32(acc_u[j]);
-            if (lane_id == 0) Mid[(int64_t)slots[j] * I + ch] = __float2half_rn(fast_silu(vg) * vu);
+            float mv = fminf(fmaxf(fast_silu(vg) * vu, -65504.0f), 65504.0f);
+            if (lane_id == 0) Mid[(int64_t)slots[j] * I + ch] = __float2half_rn(mv);
         }
         __syncthreads();
     }
@@ -856,10 +862,15 @@ sm89_moe_gemv_w2_p6_kernel(
             }
             for (int j = 0; j < n_tok; ++j) {
                 const __half2* m2 = reinterpret_cast<const __half2*>(sM + j * I + k_base);
-                __half2 s = __float2half2_rn(0.0f);
+                float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) s = __hfma2(fw[i], m2[i], s);
-                float v = warp_sum_f32((__half2float(s.x) + __half2float(s.y)) * ws);
+                for (int i = 0; i < 8; ++i) {
+                    float2 ffw = __half22float2(fw[i]);
+                    float2 fm = __half22float2(m2[i]);
+                    s0 = fmaf(ffw.x, fm.x, s0);
+                    s1 = fmaf(ffw.y, fm.y, s1);
+                }
+                float v = warp_sum_f32((s0 + s1) * ws);
                 if (lane_id == 0) {
                     C2[(int64_t)slots[j] * H + ch_base + r] = __float2bfloat16_rn(v * rw[j]);
                 }
@@ -992,7 +1003,10 @@ sm89_hc_mix_down_p6_kernel(
             const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
             __half2 hh[4];
 #pragma unroll
-            for (int q = 0; q < 4; ++q) hh[q] = __float22half2_rn(__bfloat1622float2(b2[q]));
+            for (int q = 0; q < 4; ++q) {
+                float2 f = __bfloat1622float2(b2[q]);
+                hh[q] = __floats2half2_rn(fminf(fmaxf(f.x, -65504.0f), 65504.0f), fminf(fmaxf(f.y, -65504.0f), 65504.0f));
+            }
             *reinterpret_cast<uint4*>(&s_x[st][x_r][x_swz]) = *reinterpret_cast<const uint4*>(hh);
         } else {
             *reinterpret_cast<uint4*>(&s_x[st][x_r][x_swz]) = make_uint4(0u, 0u, 0u, 0u);
@@ -1041,6 +1055,7 @@ sm89_hc_mix_down_p6_kernel(
             asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                          : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
         }
+        if (i + 1 < 8) __syncthreads();
     }
 
     s_red[warp_id][r0][tid_g * 2] = d0; s_red[warp_id][r0][tid_g * 2 + 1] = d1;

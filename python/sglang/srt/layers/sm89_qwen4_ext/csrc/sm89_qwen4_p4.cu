@@ -92,16 +92,22 @@ __device__ __forceinline__ void unpack16_fp8_to_h2(const uint4& w16, __half2 wf[
 __device__ __forceinline__ float dot16_h2(const __half2 wf[8], const uint4& x0, const uint4& x1) {
     const __half2* h0 = reinterpret_cast<const __half2*>(&x0);
     const __half2* h1 = reinterpret_cast<const __half2*>(&x1);
-    __half2 s0 = __hmul2(wf[0], h0[0]);
-    __half2 s1 = __hmul2(wf[1], h0[1]);
-    s0 = __hfma2(wf[2], h0[2], s0);
-    s1 = __hfma2(wf[3], h0[3], s1);
-    s0 = __hfma2(wf[4], h1[0], s0);
-    s1 = __hfma2(wf[5], h1[1], s1);
-    s0 = __hfma2(wf[6], h1[2], s0);
-    s1 = __hfma2(wf[7], h1[3], s1);
-    __half2 st = __hadd2(s0, s1);
-    return __half2float(st.x) + __half2float(st.y);
+    float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 fw = __half22float2(wf[i]);
+        float2 fx = __half22float2(h0[i]);
+        s0 = fmaf(fw.x, fx.x, s0);
+        s1 = fmaf(fw.y, fx.y, s1);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 fw = __half22float2(wf[4 + i]);
+        float2 fx = __half22float2(h1[i]);
+        s0 = fmaf(fw.x, fx.x, s0);
+        s1 = fmaf(fw.y, fx.y, s1);
+    }
+    return s0 + s1;
 }
 
 // ============================================================================
@@ -183,7 +189,8 @@ sm89_dense_decode_tc_pc_kernel(
             __half2 hh[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                hh[i] = __float22half2_rn(__bfloat1622float2(b2[i]));
+                float2 f = __bfloat1622float2(b2[i]);
+                hh[i] = __floats2half2_rn(fminf(fmaxf(f.x, -65504.0f), 65504.0f), fminf(fmaxf(f.y, -65504.0f), 65504.0f));
             }
             *reinterpret_cast<uint4*>(&s_x[stage][x_ld_r][x_swz_off]) = *reinterpret_cast<const uint4*>(hh);
         } else {

@@ -45,7 +45,16 @@ def test_moe_v5():
     out = p5.moe_decode_v5(x, w13, s13, w2, s2, twts, tids)
     c = _cos(out, ref)
     assert c > 0.9999
-    print(f"[PASS] MoE Decode v5 parallel-scan (cos={c:.6f})")
+    # Extreme outlier regression test: must never overflow FP16 / produce NaN
+    x_big = x.clone() * 40.0
+    x_big[0, :32] = 120.0
+    w13_big = (torch.randn(256, 1024, 2048, device="cuda") * 200.0).clamp(-448, 448).to(torch.float8_e4m3fn)
+    w2_big = (torch.randn(256, 2048, 512, device="cuda") * 200.0).clamp(-448, 448).to(torch.float8_e4m3fn)
+    out_big = p5.moe_decode_v5(x_big, w13_big, s13, w2_big, s2, twts, tids)
+    assert torch.isfinite(out_big).all(), "NaN/Inf detected in MoE v5 under outlier activations!"
+    for _ in range(10):
+        assert torch.equal(out_big, p5.moe_decode_v5(x_big, w13_big, s13, w2_big, s2, twts, tids))
+    print(f"[PASS] MoE Decode v5 parallel-scan (cos={c:.6f}, outlier finite=True, det=True)")
 
 
 def test_dflash_splitkv_and_silu_quant():
