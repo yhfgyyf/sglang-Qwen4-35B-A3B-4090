@@ -92,22 +92,73 @@ sglang-qwen4-check-env
 
 ## 4. 启动 Server
 
-### 一键命令启动（`pip install` 后直接可用）
+提供三种 KV / 前缀缓存启动模式（均保留 `10` 并发、`bs=[1,2,4,6,8,10]` 全量 CUDA Graph 与零主模型量化）：
+
+| 启动模式 | 活跃上下文上限 | 前缀缓存总容量（KV / Mamba） | 适用场景 |
+|---|---:|---:|---|
+| **方式 1：内存 HiCache（默认推荐）** | `329K` 纯 HBM | `1.64M`（`329K` GPU + `1.32M` 内存）/ `241` Mamba | 多轮对话、代码 Agent、共享前缀，TTFT 最低（`47–70 ms`）且 Decode 满血 HBM |
+| **方式 2：HiCache + Host-Only Mamba** | `~430K` 纯 HBM | `~2.1M`（`~430K` GPU + `~1.7M` 内存）/ `~96` Mamba | 单条/活跃上下文需达 `330K–430K`，同时保留内存 HiCache |
+| **方式 3：Lazy-Pinned Host UVA** | `1.32M–1.53M`（GPU+UVA） | `274K` GPU + `1.05M` UVA（开 Radix）或 `480K` + `1.05M`（关 Radix） | 单条 `500K–1M` 超长输入、`10×105K` 互不共享并发、开机 `0 B` 锁页内存 |
+
+### 方式 1：原生 NVFP4 前缀缓存 + 内存 HiCache（默认推荐）
 
 ```bash
+# 一键命令启动（pip install 后直接可用）
 sglang-qwen4-4090 \
   --model-path ./models/Qwen4-35B-A3B-FP8 \
   --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
   --host 0.0.0.0 --port 30000
-```
 
-### 或使用启动脚本
-
-```bash
+# 或使用启动脚本
 MODEL_PATH=./models/Qwen4-35B-A3B-FP8 \
 DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-Dflash2-FP8 \
-PORT=30000 \
-bash scripts/launch_server.sh
+PORT=30000 bash scripts/launch_server.sh
+```
+
+### 方式 2：内存 HiCache + Host-Only Mamba 检查点（活跃 GPU KV 扩至 `~430K`）
+
+通过 `SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1` 将 Mamba Radix 检查点直接存放于宿主机内存，从而可将 `--max-mamba-cache-size` 缩减至 `24`（`ratio=2`，依然支持满额 10 并发），额外腾出 `~0.77 GiB` 显存给 L1 GPU 热 KV：
+
+```bash
+# 一键命令启动
+SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1 sglang-qwen4-4090 \
+  --model-path ./models/Qwen4-35B-A3B-FP8 \
+  --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
+  --max-mamba-cache-size 24 --hicache-ratio 4.0 \
+  --host 0.0.0.0 --port 30000
+
+# 或使用启动脚本
+SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1 \
+MAX_MAMBA_CACHE_SIZE=24 HICACHE_RATIO=4.0 \
+MODEL_PATH=./models/Qwen4-35B-A3B-FP8 \
+DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-Dflash2-FP8 \
+PORT=30000 bash scripts/launch_server.sh
+```
+
+### 方式 3：Lazy-Pinned Host UVA 双层 KV（支持单条 `1M` / `10×105K` 并发）
+
+开启 `SGLANG_QSA_LAZY_HOST_KV=1` 并关闭 HiCache，开机 `0 B` 锁页内存，活跃 KV 超出显存时按需惰性映射至宿主机内存零拷贝 UVA：
+
+```bash
+# 一键命令启动（保留 GPU Radix 前缀缓存：274K GPU 热 KV + 1.05M UVA = 1.32M）
+SGLANG_QSA_LAZY_HOST_KV=1 sglang-qwen4-4090 \
+  --model-path ./models/Qwen4-35B-A3B-FP8 \
+  --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
+  --hicache-ratio 0 --max-mamba-cache-size 48 \
+  --host 0.0.0.0 --port 30000
+
+# 一键命令启动（关闭前缀缓存换最大 GPU 热 KV：480K GPU 热 KV + 1.05M UVA = 1.53M）
+SGLANG_QSA_LAZY_HOST_KV=1 sglang-qwen4-4090 \
+  --model-path ./models/Qwen4-35B-A3B-FP8 \
+  --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
+  --hicache-ratio 0 --disable-radix-cache --max-mamba-cache-size 10 \
+  --host 0.0.0.0 --port 30000
+
+# 或使用启动脚本（如需 480K+1.05M 模式，追加 DISABLE_RADIX_CACHE=1 MAX_MAMBA_CACHE_SIZE=10）
+SGLANG_QSA_LAZY_HOST_KV=1 ENABLE_HICACHE=0 \
+MODEL_PATH=./models/Qwen4-35B-A3B-FP8 \
+DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-Dflash2-FP8 \
+PORT=30000 bash scripts/launch_server.sh
 ```
 
 ---

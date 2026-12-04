@@ -92,22 +92,73 @@ sglang-qwen4-check-env
 
 ## 4. Launch Server
 
-### Quick Launch (after `pip install`)
+Three KV / prefix cache launch modes are supported (all preserve `10` concurrent requests, full `bs=[1,2,4,6,8,10]` CUDA Graphs, and 0% target-weight quantization):
+
+| Mode | Active GPU Context | Total Prefix Cache (KV / Mamba) | Best For |
+|---|---:|---:|---|
+| **Mode 1: Memory HiCache (Default)** | `329K` HBM | `1.64M` (`329K` GPU + `1.32M` RAM) / `241` Mamba | Multi-turn chat, coding agents, shared prefixes, lowest TTFT (`47–70 ms`) & 100% HBM decode |
+| **Mode 2: HiCache + Host-Only Mamba** | `~430K` HBM | `~2.1M` (`~430K` GPU + `~1.7M` RAM) / `~96` Mamba | Longer active context (`330K–430K`) while retaining Memory HiCache |
+| **Mode 3: Lazy-Pinned Host UVA** | `1.32M–1.53M` (GPU+UVA) | `274K` GPU + `1.05M` UVA (`1.32M`, Radix on) or `480K` + `1.05M` (`1.53M`, Radix off) | Single-request `500K–1M` context, `10×105K` unshared concurrent long prompts, `0 B` pinned at boot |
+
+### Mode 1: Native NVFP4 Radix Prefix Cache + Memory HiCache (Recommended Default)
 
 ```bash
+# CLI (after pip install)
 sglang-qwen4-4090 \
   --model-path ./models/Qwen4-35B-A3B-FP8 \
   --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
   --host 0.0.0.0 --port 30000
-```
 
-### Or via Launch Script
-
-```bash
+# Or via script
 MODEL_PATH=./models/Qwen4-35B-A3B-FP8 \
 DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-Dflash2-FP8 \
-PORT=30000 \
-bash scripts/launch_server.sh
+PORT=30000 bash scripts/launch_server.sh
+```
+
+### Mode 2: Memory HiCache + Host-Only Mamba Checkpoint (`~430K` Active GPU KV)
+
+Offloads Mamba radix checkpoints to Host RAM (`SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1`), allowing `--max-mamba-cache-size 24` (`ratio=2`, still supports 10 concurrent requests) and freeing `~0.77 GiB` VRAM for larger L1 GPU KV:
+
+```bash
+# CLI
+SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1 sglang-qwen4-4090 \
+  --model-path ./models/Qwen4-35B-A3B-FP8 \
+  --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
+  --max-mamba-cache-size 24 --hicache-ratio 4.0 \
+  --host 0.0.0.0 --port 30000
+
+# Or via script
+SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1 \
+MAX_MAMBA_CACHE_SIZE=24 HICACHE_RATIO=4.0 \
+MODEL_PATH=./models/Qwen4-35B-A3B-FP8 \
+DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-Dflash2-FP8 \
+PORT=30000 bash scripts/launch_server.sh
+```
+
+### Mode 3: Lazy-Pinned Host UVA Dual-Tier KV (`1M` Single-Request / `10×105K` Concurrent)
+
+Allocates `0 B` host RAM at boot and expands on demand via zero-copy UVA (`SGLANG_QSA_LAZY_HOST_KV=1`):
+
+```bash
+# CLI (with GPU Radix Cache: 274K GPU hot + 1.05M UVA = 1.32M total)
+SGLANG_QSA_LAZY_HOST_KV=1 sglang-qwen4-4090 \
+  --model-path ./models/Qwen4-35B-A3B-FP8 \
+  --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
+  --hicache-ratio 0 --max-mamba-cache-size 48 \
+  --host 0.0.0.0 --port 30000
+
+# CLI (max GPU hot KV without Radix Cache: 480K GPU hot + 1.05M UVA = 1.53M total)
+SGLANG_QSA_LAZY_HOST_KV=1 sglang-qwen4-4090 \
+  --model-path ./models/Qwen4-35B-A3B-FP8 \
+  --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
+  --hicache-ratio 0 --disable-radix-cache --max-mamba-cache-size 10 \
+  --host 0.0.0.0 --port 30000
+
+# Or via script (add DISABLE_RADIX_CACHE=1 MAX_MAMBA_CACHE_SIZE=10 for 480K+1.05M mode)
+SGLANG_QSA_LAZY_HOST_KV=1 ENABLE_HICACHE=0 \
+MODEL_PATH=./models/Qwen4-35B-A3B-FP8 \
+DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-Dflash2-FP8 \
+PORT=30000 bash scripts/launch_server.sh
 ```
 
 ---

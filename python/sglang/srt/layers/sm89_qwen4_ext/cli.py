@@ -50,8 +50,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mem-fraction-static", type=float, default=0.94)
     parser.add_argument("--chunked-prefill-size", type=int, default=8192)
     parser.add_argument("--max-running-requests", type=int, default=10)
-    parser.add_argument("--max-mamba-cache-size", type=int, default=48, help="GPU Mamba state slots (>= 4 * max_running_requests for extra_buffer_lazy)")
+    parser.add_argument("--max-mamba-cache-size", type=int, default=48, help="GPU Mamba state slots (48 for HiCache, 24 with host-only Mamba checkpoint, 10 with --disable-radix-cache)")
     parser.add_argument("--hicache-ratio", type=float, default=4.0, help="Host RAM HiCache size ratio vs GPU KV/Mamba (0 to disable HiCache)")
+    parser.add_argument("--disable-radix-cache", action="store_true", help="Disable Radix Prefix Cache (for max 480K GPU + 1.05M Lazy-Host UVA capacity)")
     parser.add_argument("--context-length", type=int, default=1048576)
     parser.add_argument("--host-kv-slots", type=int, default=1048576, help="Lazy-pinned host UVA cold NVFP4 KV slots (when HiCache is disabled)")
     args, extra_args = parser.parse_known_args(argv)
@@ -62,28 +63,35 @@ def main(argv: list[str] | None = None) -> int:
     env["SGLANG_QSA_HOST_KV_SLOTS"] = str(args.host_kv_slots)
     env.setdefault("CUDA_HOME", "/usr/local/cuda")
 
-    cache_args: list[str] = [
-        "--mamba-radix-cache-strategy",
-        "extra_buffer_lazy",
-        "--max-mamba-cache-size",
-        str(args.max_mamba_cache_size),
-    ]
-    if args.hicache_ratio > 0:
-        cache_args.extend(
-            [
-                "--enable-hierarchical-cache",
-                "--hicache-ratio",
-                str(args.hicache_ratio),
-                "--hicache-size",
-                "0",
-                "--hicache-write-policy",
-                "write_through",
-                "--hicache-mem-layout",
-                "page_first",
-                "--hicache-io-backend",
-                "kernel",
-            ]
-        )
+    if args.disable_radix_cache:
+        cache_args: list[str] = [
+            "--disable-radix-cache",
+            "--max-mamba-cache-size",
+            str(args.max_mamba_cache_size),
+        ]
+    else:
+        cache_args = [
+            "--mamba-radix-cache-strategy",
+            "extra_buffer_lazy",
+            "--max-mamba-cache-size",
+            str(args.max_mamba_cache_size),
+        ]
+        if args.hicache_ratio > 0:
+            cache_args.extend(
+                [
+                    "--enable-hierarchical-cache",
+                    "--hicache-ratio",
+                    str(args.hicache_ratio),
+                    "--hicache-size",
+                    "0",
+                    "--hicache-write-policy",
+                    "write_through",
+                    "--hicache-mem-layout",
+                    "page_first",
+                    "--hicache-io-backend",
+                    "kernel",
+                ]
+            )
 
     cmd = [
         sys.executable,

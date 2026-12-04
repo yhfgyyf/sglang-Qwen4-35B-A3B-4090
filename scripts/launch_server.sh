@@ -10,7 +10,9 @@ MEM_FRAC="${MEM_FRAC:-0.94}"
 CHUNK_SIZE="${CHUNK_SIZE:-8192}"
 MAX_REQS="${MAX_REQS:-10}"
 MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-48}"
+ENABLE_HICACHE="${ENABLE_HICACHE:-1}"
 HICACHE_RATIO="${HICACHE_RATIO:-4.0}"
+DISABLE_RADIX_CACHE="${DISABLE_RADIX_CACHE:-0}"
 HOST_KV_SLOTS="${HOST_KV_SLOTS:-1048576}"
 
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
@@ -46,6 +48,23 @@ export SGLANG_OPT_DFLASH_AUX_OVERLAP=0
 export SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH=0
 export SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1
 
+CACHE_ARGS=()
+if [[ "${DISABLE_RADIX_CACHE}" == "1" ]]; then
+  CACHE_ARGS+=(--disable-radix-cache --max-mamba-cache-size "${MAX_MAMBA_CACHE_SIZE}")
+else
+  CACHE_ARGS+=(--mamba-radix-cache-strategy extra_buffer_lazy --max-mamba-cache-size "${MAX_MAMBA_CACHE_SIZE}")
+  if [[ "${ENABLE_HICACHE}" == "1" ]]; then
+    CACHE_ARGS+=(
+      --enable-hierarchical-cache
+      --hicache-ratio "${HICACHE_RATIO}"
+      --hicache-size 0
+      --hicache-write-policy write_through
+      --hicache-mem-layout page_first
+      --hicache-io-backend kernel
+    )
+  fi
+fi
+
 exec python3 -m sglang.launch_server \
   --model-path "${MODEL_PATH}" \
   --trust-remote-code \
@@ -63,14 +82,7 @@ exec python3 -m sglang.launch_server \
   --ple-offload-backend pinned \
   --mem-fraction-static "${MEM_FRAC}" \
   --chunked-prefill-size "${CHUNK_SIZE}" \
-  --mamba-radix-cache-strategy extra_buffer_lazy \
-  --max-mamba-cache-size "${MAX_MAMBA_CACHE_SIZE}" \
-  --enable-hierarchical-cache \
-  --hicache-ratio "${HICACHE_RATIO}" \
-  --hicache-size 0 \
-  --hicache-write-policy write_through \
-  --hicache-mem-layout page_first \
-  --hicache-io-backend kernel \
+  "${CACHE_ARGS[@]}" \
   --cuda-graph-backend-prefill disabled \
   --cuda-graph-backend-decode full \
   --cuda-graph-bs-decode 1 2 4 6 8 10 \
