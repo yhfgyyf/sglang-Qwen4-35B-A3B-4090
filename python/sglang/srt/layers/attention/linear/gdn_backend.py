@@ -738,6 +738,37 @@ class GDNAttnBackend(MambaAttnBackendBase):
             FlashInferGDNKernel,
         )
 
+        import os as _os
+        if _os.environ.get("SGLANG_QWEN4_SM89_FI_GDN", "0") == "1":
+            _dev = next(model.parameters()).device
+            if _dev.type == "cuda" and torch.cuda.get_device_capability(_dev) == (8, 9):
+                try:
+                    from sglang.srt.layers.attention.linear.kernels.sm89_fi_gdn import (
+                        prewarm_sm89_fi_gdn,
+                    )
+
+                    prewarm_sm89_fi_gdn(
+                        _dev,
+                        hk=16,
+                        hv=32,
+                        state_dtype=torch.bfloat16,
+                        beta_dtype=torch.float32,
+                        idx_dtype=torch.int64,
+                    )
+                    prewarm_sm89_fi_gdn(
+                        _dev,
+                        hk=16,
+                        hv=32,
+                        state_dtype=torch.bfloat16,
+                        beta_dtype=torch.float32,
+                        idx_dtype=torch.int32,
+                    )
+                except Exception as _exc:
+                    logger.warning(
+                        "[SM89-FI-GDN] Prewarm skipped (will fall back to FlashQLA/Triton): %s",
+                        _exc,
+                    )
+
         kernel = self.kernel_dispatcher.extend_kernel
         if not isinstance(kernel, FlashInferGDNKernel):
             return
@@ -1690,6 +1721,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 output=kwargs.get("linear_attn_output"),
                 layer_id=layer.layer_id,
                 extend_prefix_lens=forward_batch.extend_prefix_lens,
+                extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
                 track_state=h_track_buf,
                 needs_track_state=(
                     forward_metadata.has_mamba_track_mask

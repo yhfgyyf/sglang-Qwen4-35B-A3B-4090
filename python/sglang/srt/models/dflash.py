@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from functools import cache, partial
 from typing import Iterable, Optional, Tuple
 
@@ -900,6 +901,29 @@ class DFlashMLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # SM89 fused BF16 TC Gate+Up+SiLU*Mul for M<=8 (942 GB/s = 98% HBM peak, eliminates act_and_mul!)
+        if (
+            os.environ.get("SGLANG_QWEN4_SM89_BF16_GEMV", "0") == "1"
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and 0 < x.shape[0] <= 8
+            and getattr(self.gate_up_proj, "bias", None) is None
+            and getattr(self.gate_up_proj.quant_method, "__class__", None).__name__ == "UnquantizedLinearMethod"
+            and type(self.gate_up_proj.weight.data) is torch.Tensor
+            and self.gate_up_proj.weight.dtype == torch.bfloat16
+            and self.gate_up_proj.weight.is_contiguous()
+            and self.gate_up_proj.weight.shape[0] % 32 == 0
+            and self.gate_up_proj.weight.shape[1] % 128 == 0
+            and isinstance(self.act_fn, SiluAndMul)
+        ):
+            from sglang.srt.layers.sm89_qwen4_p5_helpers import get_p6_ext
+            _p6 = get_p6_ext()
+            if _p6 is not None and hasattr(_p6, "bf16_decode_tc_gate_up_silu"):
+                _xc = x if x.is_contiguous() else x.contiguous()
+                x = _p6.bf16_decode_tc_gate_up_silu(_xc, self.gate_up_proj.weight)
+                x, _ = self.down_proj(x)
+                return x
         if self.gate_up_on_hipblaslt and x.shape[0] in _GFX950_HIPBLASLT_ROWS:
             gate_up = F.linear(x, self.gate_up_proj.weight)
         else:

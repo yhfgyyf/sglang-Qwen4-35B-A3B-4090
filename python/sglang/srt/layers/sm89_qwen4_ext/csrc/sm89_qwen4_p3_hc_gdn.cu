@@ -238,43 +238,55 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
     );
 }
 
-// SM89 BF16 Tensor Core fused Up + Sigmoid * x_normed + Mean(hc=4)
-// Tile: BM=64, BN=64 (of HS=2048), K=256 (BK=32, 8 stages).
-// 4 warps/CTA (128 threads); warp w owns rows [w*16 .. w*16+15], all 64 cols (8 m16n8 tiles).
-// SMEM: s_h[64][256] (32KB, padded/swizzled) + s_w[2][64][32] (8KB) = 40 KB -> 2 CTAs/SM!
-__global__ void __launch_bounds__(128, 2) hc_mix_up_fuse_mma_kernel(
+__device__ __forceinline__ uint32_t smem_u32_p3(const void* ptr) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+}
+
+// SM89 BF16 Tensor Core fused Up + Sigmoid * x_normed + Mean(hc=4) — V2 Zero-Bank-Conflict ldmatrix.x4
+// Tile: BM in {32, 64}, BN=64 (of HS=2048), K=256 (BK=64, 4 stages — halves barriers & doubles coalescing).
+// 8 warps/CTA (256 threads):
+//   - BM=64 (M > 512): 4x2 warp grid (each warp 16x32, 2x ldmatrix.x4 for B), 48 KB SMEM -> 2 CTAs/SM (33.3% Occ)
+//   - BM=32 (M <= 512): 2x4 warp grid (each warp 16x16, 1x ldmatrix.x4 for B), 32 KB SMEM -> 256 CTAs @ M=256 (33.3% Occ, 4x vs old!)
+// XOR swizzle on 8x16B (128B) rows gives 0.00% LD & ST SMEM bank conflicts, 4x fewer MIO ops, and 128B coalesced out stores!
+template <int BM, int WARP_M, int WARP_N>
+__global__ void __launch_bounds__(256, 2) hc_mix_up_fuse_mma_v2_kernel(
     const __nv_bfloat16* __restrict__ h_in,     // [M, 256]
     const __nv_bfloat16* __restrict__ w_up,     // [8192, 256]
     const __nv_bfloat16* __restrict__ x_normed, // [M, 8192]
     __nv_bfloat16* __restrict__ out,            // [M, 2048]
     int M
 ) {
+    static_assert(WARP_M * WARP_N == 8, "Requires 8 warps (256 threads)");
     constexpr int HS = 2048;
     constexpr int D = 8192;
     constexpr int R = 256;
-    constexpr int BM = 64;
     constexpr int BN = 64;
-    constexpr int BK = 32;
-    // Swizzled 8-bf16 (16B) chunks: 256/8 = 32 chunks/row, 32/8 = 4 chunks/row
-    // Using XOR swizzle on 16B chunks eliminates all SMEM bank conflicts on 32-bit loads.
-    __shared__ __align__(16) __nv_bfloat16 s_h[BM][R];
-    __shared__ __align__(16) __nv_bfloat16 s_w[2][BN][BK];
+    constexpr int BK = 64;
+    constexpr int WN_COLS = BN / WARP_N;
+    constexpr int NT = WN_COLS / 8;
+    constexpr int NP = NT / 2;
 
-    const int j0 = blockIdx.x * BN; // 0..1984 (multiple of 64)
+    __shared__ __align__(128) __nv_bfloat16 s_h[BM][R];
+    __shared__ __align__(128) __nv_bfloat16 s_w[2][BN][BK];
+
+    const int j0 = blockIdx.x * BN;
     const int m0 = blockIdx.y * BM;
-    const int tid = threadIdx.x;    // 0..127
-    const int warp_id = tid >> 5;   // 0..3
+    const int tid = threadIdx.x;    // 0..255
+    const int warp_id = tid >> 5;   // 0..7
     const int lane = tid & 31;      // 0..31
     const int gid = lane >> 2;      // 0..7
     const int tid_g = lane & 3;     // 0..3
+    const int wm = warp_id / WARP_N;
+    const int wn = warp_id % WARP_N;
+    const int wn_col_base = wn * WN_COLS;
 
-    // Load h_in[m0..m0+63, 0..255] into s_h ONCE (64 * 32 = 2048 int4s -> 16 per thread)
-    // Apply 16B-chunk XOR swizzle: phys_chunk = chunk ^ (row & 7)
+    // Load h_in[m0..m0+BM-1, 0..255] into s_h ONCE (BM*32 16B chunks -> BM/8 iters per thread)
+    constexpr int H_ITERS = (BM * 32) / 256;
 #pragma unroll
-    for (int it = 0; it < 16; ++it) {
-        const int lin = it * 128 + tid;
-        const int r = lin >> 5;       // 0..63
-        const int ch = lin & 31;      // 0..31 (each chunk = 8 bf16s = 16B)
+    for (int it = 0; it < H_ITERS; ++it) {
+        const int lin = it * 256 + tid;
+        const int r = lin >> 5;
+        const int ch = lin & 31;
         const int phys_ch = ch ^ (r & 7);
         const int gm = m0 + r;
         cp_async_ca_16(&s_h[r][phys_ch * 8],
@@ -283,25 +295,25 @@ __global__ void __launch_bounds__(128, 2) hc_mix_up_fuse_mma_kernel(
     }
     asm volatile("cp.async.commit_group;\n");
 
-    float out_acc[8][4];
+    float out_acc[NT][4];
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
+    for (int nt = 0; nt < NT; ++nt) {
         out_acc[nt][0] = 0.0f;
         out_acc[nt][1] = 0.0f;
         out_acc[nt][2] = 0.0f;
         out_acc[nt][3] = 0.0f;
     }
 
-    // Helper lambda to load a BN x BK (64 x 32) tile of w_up into s_w[stage]
-    // 64 * 4 = 256 int4s -> 2 per thread. Swizzle chunk (0..3) with (row & 3).
+    // Load BN x BK (64 x 64) tile of w_up into s_w[stage]: 512 16B chunks -> 2 per thread
+    // 128B full-cacheline coalesced global loads + 0% SMEM ST & LD bank conflicts via ch ^ (r & 7)
     auto load_w_tile = [&](int stage, int c, int k_tile) {
         const int k_base = k_tile * BK;
 #pragma unroll
         for (int it = 0; it < 2; ++it) {
-            const int lin = it * 128 + tid;
-            const int r = lin >> 2;  // 0..63
-            const int ch = lin & 3;  // 0..3
-            const int phys_ch = ch ^ (r & 3);
+            const int lin = it * 256 + tid;
+            const int r = lin >> 3;  // 0..63
+            const int ch = lin & 7;  // 0..7
+            const int phys_ch = ch ^ (r & 7);
             const int w_row = c * HS + j0 + r;
             cp_async_ca_16(&s_w[stage][r][phys_ch * 8],
                            w_up + static_cast<int64_t>(w_row) * R + k_base + ch * 8,
@@ -310,86 +322,92 @@ __global__ void __launch_bounds__(128, 2) hc_mix_up_fuse_mma_kernel(
         asm volatile("cp.async.commit_group;\n");
     };
 
-    const int wr0 = warp_id * 16 + gid;
+    const int wr0 = wm * 16 + gid;
     const int wr1 = wr0 + 8;
+    const int a_ld_row = wm * 16 + (lane & 15);
+    const int a_ld_c_off = lane >> 4;
+    const int b_ld_r_off = ((lane >> 4) * 8) + (lane & 7);
+    const int b_ld_c_off = (lane >> 3) & 1;
 
-    // Wait for s_h before entering branch loop (actually issue first w tile first to overlap!)
     load_w_tile(0, 0, 0);
     asm volatile("cp.async.wait_group 0;\n");
     __syncthreads();
 
     for (int c = 0; c < 4; ++c) {
-        float gate_acc[8][4];
+        float gate_acc[NT][4];
 #pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
+        for (int nt = 0; nt < NT; ++nt) {
             gate_acc[nt][0] = 0.0f;
             gate_acc[nt][1] = 0.0f;
             gate_acc[nt][2] = 0.0f;
             gate_acc[nt][3] = 0.0f;
         }
 
-        // 8 K-tiles of BK=32 (each K-tile has 2 m16n8k16 steps)
+        // 4 K-tiles of BK=64 (each has 4 m16n8k16 sub-steps)
 #pragma unroll
-        for (int kt = 0; kt < 8; ++kt) {
+        for (int kt = 0; kt < 4; ++kt) {
             const int cur = kt & 1;
             const int nxt = cur ^ 1;
-            if (kt + 1 < 8) {
+            if (kt + 1 < 4) {
                 load_w_tile(nxt, c, kt + 1);
             } else if (c + 1 < 4) {
-                // Prefetch k=0 of next branch!
                 load_w_tile(nxt, c + 1, 0);
             }
 
-            // Two k16 sub-steps: kk = 0 (k=0..15) and kk = 1 (k=16..31)
 #pragma unroll
-            for (int kk = 0; kk < 2; ++kk) {
-                const int h_ch0 = kt * 4 + kk * 2 + 0;
-                const int h_ch1 = kt * 4 + kk * 2 + 1;
-                const int w_ch0 = kk * 2 + 0;
-                const int w_ch1 = kk * 2 + 1;
+            for (int kk = 0; kk < 4; ++kk) {
+                const int h_ch0 = kt * 8 + kk * 2;
+                const int w_ch0 = kk * 2;
 
-                // Load A fragments (16x16) from swizzled s_h
-                const int p_h0_r0 = (h_ch0 ^ (wr0 & 7)) * 8 + tid_g * 2;
-                const int p_h1_r0 = (h_ch1 ^ (wr0 & 7)) * 8 + tid_g * 2;
-                const int p_h0_r1 = (h_ch0 ^ (wr1 & 7)) * 8 + tid_g * 2;
-                const int p_h1_r1 = (h_ch1 ^ (wr1 & 7)) * 8 + tid_g * 2;
+                const int ac = h_ch0 + a_ld_c_off;
+                uint32_t ap = smem_u32_p3(&s_h[a_ld_row][(ac ^ (a_ld_row & 7)) * 8]);
+                uint32_t a0, a1, a2, a3;
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
+                    : "r"(ap)
+                );
 
-                uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_h[wr0][p_h0_r0]);
-                uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_h[wr1][p_h0_r1]);
-                uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_h[wr0][p_h1_r0]);
-                uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_h[wr1][p_h1_r1]);
-
-                // 8 N-tiles of 8 columns each
 #pragma unroll
-                for (int nt = 0; nt < 8; ++nt) {
-                    const int wn = nt * 8 + gid;
-                    const int p_w0 = (w_ch0 ^ (wn & 3)) * 8 + tid_g * 2;
-                    const int p_w1 = (w_ch1 ^ (wn & 3)) * 8 + tid_g * 2;
-                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_w[cur][wn][p_w0]);
-                    uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_w[cur][wn][p_w1]);
+                for (int np = 0; np < NP; ++np) {
+                    const int br = wn_col_base + np * 16 + b_ld_r_off;
+                    const int bc = w_ch0 + b_ld_c_off;
+                    uint32_t bp = smem_u32_p3(&s_w[cur][br][(bc ^ (br & 7)) * 8]);
+                    uint32_t b0_e, b1_e, b0_o, b1_o;
+                    asm volatile(
+                        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                        : "=r"(b0_e), "=r"(b1_e), "=r"(b0_o), "=r"(b1_o)
+                        : "r"(bp)
+                    );
                     mma_m16n8k16_bf16(
-                        gate_acc[nt][0], gate_acc[nt][1], gate_acc[nt][2], gate_acc[nt][3],
-                        a0, a1, a2, a3, b0, b1
+                        gate_acc[np * 2][0], gate_acc[np * 2][1],
+                        gate_acc[np * 2][2], gate_acc[np * 2][3],
+                        a0, a1, a2, a3, b0_e, b1_e
+                    );
+                    mma_m16n8k16_bf16(
+                        gate_acc[np * 2 + 1][0], gate_acc[np * 2 + 1][1],
+                        gate_acc[np * 2 + 1][2], gate_acc[np * 2 + 1][3],
+                        a0, a1, a2, a3, b0_o, b1_o
                     );
                 }
             }
 
-            if (kt + 1 < 8 || c + 1 < 4) {
+            if (kt + 1 < 4) {
                 asm volatile("cp.async.wait_group 0;\n");
                 __syncthreads();
             }
         }
 
-        // Fuse sigmoid(gate) * x_normed directly in registers!
+        // Fuse sigmoid(gate) * x_normed directly in registers (overlaps with next branch's s_w prefetch!)
         const int gm0 = m0 + wr0;
         const int gm1 = m0 + wr1;
         const bool v0 = (gm0 < M);
         const bool v1 = (gm1 < M);
-        const int64_t x_base0 = static_cast<int64_t>(gm0) * D + c * HS + j0;
-        const int64_t x_base1 = static_cast<int64_t>(gm1) * D + c * HS + j0;
+        const int64_t x_base0 = static_cast<int64_t>(gm0) * D + c * HS + j0 + wn_col_base;
+        const int64_t x_base1 = static_cast<int64_t>(gm1) * D + c * HS + j0 + wn_col_base;
 
 #pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
+        for (int nt = 0; nt < NT; ++nt) {
             const int col = nt * 8 + tid_g * 2;
             if (v0) {
                 __nv_bfloat162 x2 = *reinterpret_cast<const __nv_bfloat162*>(x_normed + x_base0 + col);
@@ -404,26 +422,37 @@ __global__ void __launch_bounds__(128, 2) hc_mix_up_fuse_mma_kernel(
                 out_acc[nt][3] = fmaf(fast_sigmoid(gate_acc[nt][3]), xf.y, out_acc[nt][3]);
             }
         }
+
+        if (c + 1 < 4) {
+            asm volatile("cp.async.wait_group 0;\n");
+            __syncthreads();
+        }
     }
 
-    // Store final mean (*0.25) output
-    const int gm0 = m0 + wr0;
-    const int gm1 = m0 + wr1;
-    const bool v0 = (gm0 < M);
-    const bool v1 = (gm1 < M);
-    const int64_t o_base0 = static_cast<int64_t>(gm0) * HS + j0;
-    const int64_t o_base1 = static_cast<int64_t>(gm1) * HS + j0;
-
+    // Zero-extra-SMEM 128B full-cacheline coalesced epilogue reusing s_w (stride 72 BF16 = 0% BC!)
+    __syncthreads();
+    constexpr int OUT_STRIDE = 72;
+    __nv_bfloat16* s_out = &s_w[0][0][0];
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-        const int col = nt * 8 + tid_g * 2;
-        if (v0) {
-            __nv_bfloat162 o2 = __floats2bfloat162_rn(out_acc[nt][0] * 0.25f, out_acc[nt][1] * 0.25f);
-            *reinterpret_cast<__nv_bfloat162*>(out + o_base0 + col) = o2;
-        }
-        if (v1) {
-            __nv_bfloat162 o2 = __floats2bfloat162_rn(out_acc[nt][2] * 0.25f, out_acc[nt][3] * 0.25f);
-            *reinterpret_cast<__nv_bfloat162*>(out + o_base1 + col) = o2;
+    for (int nt = 0; nt < NT; ++nt) {
+        const int col = wn_col_base + nt * 8 + tid_g * 2;
+        *reinterpret_cast<__nv_bfloat162*>(s_out + wr0 * OUT_STRIDE + col) =
+            __floats2bfloat162_rn(out_acc[nt][0] * 0.25f, out_acc[nt][1] * 0.25f);
+        *reinterpret_cast<__nv_bfloat162*>(s_out + wr1 * OUT_STRIDE + col) =
+            __floats2bfloat162_rn(out_acc[nt][2] * 0.25f, out_acc[nt][3] * 0.25f);
+    }
+    __syncthreads();
+
+    constexpr int OUT_ITERS = (BM * 8) / 256;
+#pragma unroll
+    for (int it = 0; it < OUT_ITERS; ++it) {
+        const int lin = it * 256 + tid;
+        const int r = lin >> 3;         // 0..BM-1
+        const int c8 = (lin & 7) * 8;   // 0, 8, ..., 56 (8 threads x 16B = 128B/row!)
+        const int gm = m0 + r;
+        if (gm < M) {
+            *reinterpret_cast<uint4*>(out + static_cast<int64_t>(gm) * HS + j0 + c8) =
+                *reinterpret_cast<const uint4*>(s_out + r * OUT_STRIDE + c8);
         }
     }
 }
@@ -944,8 +973,62 @@ torch::Tensor sm89_hc_mix(
         scale_silu_bf16_inplace_kernel<<<blocks, 256, 0, stream>>>(
             reinterpret_cast<__nv_bfloat16*>(h.data_ptr<at::BFloat16>()), numel
         );
+        if (M <= 512) {
+            dim3 grid(2048 / 64, (M + 31) / 32);
+            hc_mix_up_fuse_mma_v2_kernel<32, 2, 4><<<grid, 256, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(h.data_ptr<at::BFloat16>()),
+                reinterpret_cast<const __nv_bfloat16*>(w_up.data_ptr<at::BFloat16>()),
+                reinterpret_cast<const __nv_bfloat16*>(x_normed.data_ptr<at::BFloat16>()),
+                reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+                M
+            );
+        } else {
+            dim3 grid(2048 / 64, (M + 63) / 64);
+            hc_mix_up_fuse_mma_v2_kernel<64, 4, 2><<<grid, 256, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(h.data_ptr<at::BFloat16>()),
+                reinterpret_cast<const __nv_bfloat16*>(w_up.data_ptr<at::BFloat16>()),
+                reinterpret_cast<const __nv_bfloat16*>(x_normed.data_ptr<at::BFloat16>()),
+                reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+                M
+            );
+        }
+    }
+    return out;
+}
+
+// Standalone Up+Fuse entrypoint so caller can supply P8LT-computed h (saves ~29us/call at M=8192!)
+torch::Tensor sm89_hc_mix_up_fuse(
+    torch::Tensor h,        // [M, 256] bf16 (raw down projection output; scaled*0.25 + silu in-place)
+    torch::Tensor w_up,     // [8192, 256] bf16
+    torch::Tensor x_normed  // [M, 8192] bf16
+) {
+    TORCH_CHECK(h.is_cuda() && h.scalar_type() == torch::kBFloat16);
+    TORCH_CHECK(h.dim() == 2 && h.size(1) == 256);
+    h = h.contiguous();
+    w_up = w_up.contiguous();
+    x_normed = x_normed.contiguous();
+    const int M = static_cast<int>(h.size(0));
+    auto out = torch::empty({M, 2048}, h.options());
+    if (M == 0) return out;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const int64_t numel = static_cast<int64_t>(M) * 256;
+    const int64_t n4 = numel >> 3;
+    const int blocks = static_cast<int>((n4 + 255) / 256);
+    scale_silu_bf16_inplace_kernel<<<blocks, 256, 0, stream>>>(
+        reinterpret_cast<__nv_bfloat16*>(h.data_ptr<at::BFloat16>()), numel
+    );
+    if (M <= 512) {
+        dim3 grid(2048 / 64, (M + 31) / 32);
+        hc_mix_up_fuse_mma_v2_kernel<32, 2, 4><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(h.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(w_up.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(x_normed.data_ptr<at::BFloat16>()),
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+            M
+        );
+    } else {
         dim3 grid(2048 / 64, (M + 63) / 64);
-        hc_mix_up_fuse_mma_kernel<<<grid, 128, 0, stream>>>(
+        hc_mix_up_fuse_mma_v2_kernel<64, 4, 2><<<grid, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(h.data_ptr<at::BFloat16>()),
             reinterpret_cast<const __nv_bfloat16*>(w_up.data_ptr<at::BFloat16>()),
             reinterpret_cast<const __nv_bfloat16*>(x_normed.data_ptr<at::BFloat16>()),
@@ -1223,7 +1306,10 @@ torch::Tensor sm89_gdn_recurrent_update(
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    cudaFuncSetAttribute(hc_mix_up_fuse_mma_v2_kernel<64, 4, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(hc_mix_up_fuse_mma_v2_kernel<32, 2, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     m.def("sm89_hc_mix", &sm89_hc_mix, "SM89 fused HyperConnection mix (hc=4, hs=2048, R=256)");
+    m.def("sm89_hc_mix_up_fuse", &sm89_hc_mix_up_fuse, "SM89 fused HyperConnection scale+silu+up+fuse");
     m.def("sm89_hc_combine_and_norm", &sm89_hc_combine_and_norm, "SM89 fused HyperConnection combine + GroupedGemmaRMSNorm");
     m.def("sm89_gdn_recurrent_update", &sm89_gdn_recurrent_update, "SM89 warp-resident GDN recurrent update (K=128, V=128)");
 }

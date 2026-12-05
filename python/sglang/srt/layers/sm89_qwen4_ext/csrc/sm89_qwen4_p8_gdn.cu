@@ -17,12 +17,14 @@ static constexpr int S_STRIDE = 32;  // XOR-swizzled -> 0 bank conflicts!
 
 // XOR swizzle on 8-bf16 (16-byte) chunks:
 // For K_STRIDE=128 (16 chunks of 8 bf16): swiz_col8 = col8 ^ (row & 7)
-// For S_STRIDE=32  (4 chunks of 8 bf16):  swiz_col8 = col8 ^ (row & 3)
+// For S_STRIDE=32  (4 chunks of 8 bf16, 64B = 16 banks/row):
+//   even rows live in banks 0..15, odd rows in banks 16..31, so (row >> 1) & 3
+//   maps 8 consecutive rows to ALL 8 disjoint 4-bank groups -> 0.00% LD & ST bank conflicts!
 __device__ __forceinline__ int swiz_k(int row, int col) {
     return row * 128 + (col ^ ((row & 7) << 3));
 }
 __device__ __forceinline__ int swiz_s(int row, int col) {
-    return row * 32 + (col ^ ((row & 3) << 3));
+    return row * 32 + (col ^ (((row >> 1) & 3) << 3));
 }
 
 __device__ __forceinline__ void cp_async_16B(void* smem_ptr, const void* gmem_ptr) {
@@ -210,7 +212,7 @@ __global__ void sm89_flashqla_kkt_solve_32_v3_kernel(
 
     __shared__ __align__(16) __nv_bfloat16 smem_K[BT * K_STRIDE];
     __shared__ float smem_b[BT];
-    __shared__ float smem_A[BT][36];
+    __shared__ __align__(16) float smem_A[BT][40]; // stride 40 floats = 8 banks mod 32 -> 0% BC on float2 STS.64!
     __shared__ float smem_Linv[2][16][17];
     __shared__ float smem_T[16][17];
 
@@ -253,10 +255,14 @@ __global__ void sm89_flashqla_kkt_solve_32_v3_kernel(
     for (int ni = 0; ni < 2; ++ni) {
         int c0 = wn + ni * 8 + ((lane & 3) << 1);
         int c1 = c0 + 1;
-        smem_A[r0][c0] = (r0 > c0) ? (d0[ni] * br0) : ((r0 == c0) ? 1.0f : 0.0f);
-        smem_A[r0][c1] = (r0 > c1) ? (d1[ni] * br0) : ((r0 == c1) ? 1.0f : 0.0f);
-        smem_A[r1][c0] = (r1 > c0) ? (d2[ni] * br1) : ((r1 == c0) ? 1.0f : 0.0f);
-        smem_A[r1][c1] = (r1 > c1) ? (d3[ni] * br1) : ((r1 == c1) ? 1.0f : 0.0f);
+        *reinterpret_cast<float2*>(&smem_A[r0][c0]) = make_float2(
+            (r0 > c0) ? (d0[ni] * br0) : ((r0 == c0) ? 1.0f : 0.0f),
+            (r0 > c1) ? (d1[ni] * br0) : ((r0 == c1) ? 1.0f : 0.0f)
+        );
+        *reinterpret_cast<float2*>(&smem_A[r1][c0]) = make_float2(
+            (r1 > c0) ? (d2[ni] * br1) : ((r1 == c0) ? 1.0f : 0.0f),
+            (r1 > c1) ? (d3[ni] * br1) : ((r1 == c1) ? 1.0f : 0.0f)
+        );
     }
     __syncthreads();
 

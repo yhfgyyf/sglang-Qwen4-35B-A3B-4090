@@ -140,8 +140,8 @@ struct QsaTcSplitSmem {
 }; // Total = 8,228 B -> 12 CTAs/SM (50% Occupancy on RTX 4090!)
 
 struct QsaP7Scratch {
-    static constexpr int MAX_ROW_SPLITS = 1024; // B=1 (8*64=512), B=10 (80*8=640)
-    float* part_o = nullptr; // [MAX_ROW_SPLITS, 16, 256] fp32 = 16.78 MB
+    static constexpr int MAX_ROW_SPLITS = 2048; // B=1 (8*32=256), B=10 (80*8=640), B=32 (256*8=2048)
+    float* part_o = nullptr; // [MAX_ROW_SPLITS, 16, 256] fp32 = 33.55 MB
     float* part_m = nullptr; // [MAX_ROW_SPLITS, 16]      fp32 = 64 KB
     float* part_l = nullptr; // [MAX_ROW_SPLITS, 16]      fp32 = 64 KB
     int dev_id    = -1;

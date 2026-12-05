@@ -38,6 +38,7 @@ EXTENSION_SPECS: Dict[str, tuple[str, str, Optional[str]]] = {
     "p7_turbo": ("sm89_qwen4_p7_turbo", "sm89_qwen4_p7_turbo.cu", None),
     "p8_bf16": ("sm89_qwen4_p8_bf16", "sm89_qwen4_p8_bf16.cu", None),
     "p8_gdn": ("sm89_qwen4_p8_gdn", "sm89_qwen4_p8_gdn.cu", None),
+    "nvfp4_moe": ("sm89_qwen4_nvfp4_moe", "sm89_qwen4_nvfp4_moe.cu", "SGLANG_QWEN4_SM89_NVFP4_MOE_SO"),
 }
 
 _EXTRA_LDFLAGS: Dict[str, list[str]] = {

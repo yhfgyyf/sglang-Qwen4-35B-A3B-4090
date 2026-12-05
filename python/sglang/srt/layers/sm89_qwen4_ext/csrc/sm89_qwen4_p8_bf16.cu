@@ -95,24 +95,28 @@ static const CachedPlan& get_plan(int64_t M, int64_t N, int64_t K) {
 
     // Ordered unlocked-RTX-4090 candidates verified via exhaustive sweep + NCU:
     // Large 256x128 (tile=24, stages=9) & 128x256 (tile=23, stages=9) cut L2 from 94% -> 70% and raise TC 60% -> 91-95%!
+    // CRITICAL SM89 CTA-saturation guard:
+    // A 256x128 tile needs >= 72 CTAs on 128 SMs to beat cuBLAS small-tile/Split-K heuristics.
+    // Launching 4..32 CTAs (e.g. B=32 M=256, N=512..2048) leaves 112-124 SMs idle and is 2.6x-5.7x slower!
+    const int64_t ctas_256x128 = ((N + 255) / 256) * ((M + 127) / 128);
     std::vector<Candidate> cands;
-    if (M >= 512) {
-        if (N <= 512 && K >= 4096) {
-            // Tall-skinny K-heavy (e.g. 81L HC down [M, 8192] @ [256, 8192]^T)
-            cands = {
-                {5, 20, 0, 2, 0},
-                {21, 23, 9, 2, 0},
-                {6, 24, 9, 2, 1},
-            };
-        } else if (N <= 2048 && K <= 2048) {
-            // Medium N & K (e.g. Shared Expert gate_up [1024,2048] & down [2048,512])
+    if (M >= 4096 && N <= 512 && K >= 4096) {
+        // Tall-skinny K-heavy (e.g. 81L HC down [M, 8192] @ [256, 8192]^T): 128x128 splitK=2 -> >= 128 CTAs
+        cands = {
+            {5, 20, 0, 2, 0},
+            {21, 23, 9, 2, 0},
+            {6, 24, 9, 2, 1},
+        };
+    } else if (ctas_256x128 >= 72) {
+        if (M >= 512 && N <= 2048 && K <= 2048) {
+            // Medium N & K at large M (e.g. Prefill Shared Expert gate_up [1024,2048] & down [2048,512])
             cands = {
                 {21, 23, 9, 1, 0},
                 {6, 24, 9, 1, 1},
                 {5, 20, 0, 1, 0},
             };
         } else {
-            // Big Prefill GEMMs (GDN qkv+z [12288,2048], QSA qkv [9216,2048], GDN/QSA o_proj [2048,4096])
+            // Big GEMMs with >=72 CTAs (GDN qkv+z [12288,2048], QSA qkv [9216,2048], Prefill o_proj [2048,4096])
             cands = {
                 {6, 24, 9, 1, 1},
                 {6, 24, 9, 1, 0},
@@ -120,12 +124,6 @@ static const CachedPlan& get_plan(int64_t M, int64_t N, int64_t K) {
                 {5, 20, 0, 1, 0},
             };
         }
-    } else if (M >= 128) {
-        cands = {
-            {6, 24, 9, 1, 1},
-            {21, 20, 10, 1, 0},
-            {5, 20, 0, 1, 0},
-        };
     }
 
     for (const auto& c : cands) {

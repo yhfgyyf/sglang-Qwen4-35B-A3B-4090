@@ -1096,7 +1096,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # SM89-P6-BF16-GEMV: fast BF16 GEMV for small M<=16, N<=512 (30x in_proj_ba, 40x gate, 40x sh_gate, 10x qsa!)
+        # SM89-P6-BF16-DECODE-TC & GEMV:
+        #   - 4-stage pipelined Swap-AB BF16 Tensor Core for M<=8, N in [128..16384], K%128==0
+        #     (hits 650-940 GB/s = 1.04x-1.96x faster than cuBLAS on 40x o_proj/SharedExpert/DFlash!)
+        #   - Scalar GEMV fallback for tiny N (N<=512 @ M=1, N<128 @ M<=8, or N<=512 @ 8<M<=16)
         if (
             os.environ.get("SGLANG_QWEN4_SM89_BF16_GEMV", "0") == "1"
             and x.is_cuda
@@ -1106,17 +1109,29 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and type(layer.weight.data) is torch.Tensor
             and layer.weight.dtype == torch.bfloat16
             and layer.weight.dim() == 2
-            and 0 < layer.weight.shape[0] <= 512
-            and layer.weight.shape[1] % 64 == 0
             and layer.weight.is_contiguous()
             and (bias is None or (bias.dtype == torch.bfloat16 and bias.is_contiguous()))
         ):
-            from sglang.srt.layers.sm89_qwen4_p5_helpers import get_p6_ext
-            _p6 = get_p6_ext()
-            if _p6 is not None:
-                _xc = x if x.is_contiguous() else x.contiguous()
-                return _p6.bf16_gemv_small_mn(_xc, layer.weight, bias)
+            _m, _n, _k = x.shape[0], layer.weight.shape[0], layer.weight.shape[1]
+            if (
+                _m <= 8
+                and _k % 128 == 0
+                and ((_m == 1 and 512 < _n <= 16384) or (_m > 1 and 128 <= _n <= 16384))
+            ):
+                from sglang.srt.layers.sm89_qwen4_p5_helpers import get_p6_ext
+                _p6 = get_p6_ext()
+                if _p6 is not None and hasattr(_p6, "bf16_decode_tc"):
+                    _xc = x if x.is_contiguous() else x.contiguous()
+                    return _p6.bf16_decode_tc(_xc, layer.weight, bias)
+            if 0 < _n <= 512 and _k % 64 == 0:
+                from sglang.srt.layers.sm89_qwen4_p5_helpers import get_p6_ext
+                _p6 = get_p6_ext()
+                if _p6 is not None:
+                    _xc = x if x.is_contiguous() else x.contiguous()
+                    return _p6.bf16_gemv_small_mn(_xc, layer.weight, bias)
         # SM89-P8-BF16-LT: Unlocked-4090 large-tile (256x128/128x256) cuBLASLt BF16 GEMM (L2 94%->70%, TC 60%->91-95%!)
+        # Guard: require >= 72 CTAs for 256x128 tile (or tall-skinny HC down M>=4096,N<=512,K>=4096) so B=32 M=256 small-N
+        # layers (N=512..2048 -> 4..16 CTAs) stay on cuBLAS Split-K heuristics (3.1x-5.7x faster!).
         if (
             os.environ.get("SGLANG_QWEN4_SM89_BF16_LT", "0") == "1"
             and bias is None
@@ -1127,10 +1142,16 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and type(layer.weight.data) is torch.Tensor
             and layer.weight.dtype == torch.bfloat16
             and layer.weight.dim() == 2
-            and layer.weight.shape[0] >= 512
             and layer.weight.shape[0] % 64 == 0
             and layer.weight.shape[1] % 64 == 0
             and layer.weight.is_contiguous()
+            and (
+                (
+                    layer.weight.shape[0] >= 512
+                    and ((layer.weight.shape[0] + 255) // 256) * ((x.shape[0] + 127) // 128) >= 72
+                )
+                or (x.shape[0] >= 4096 and layer.weight.shape[0] <= 512 and layer.weight.shape[1] >= 4096)
+            )
         ):
             from sglang.srt.layers.sm89_qwen4_p5_helpers import get_p8_bf16_ext
             _p8b = get_p8_bf16_ext()

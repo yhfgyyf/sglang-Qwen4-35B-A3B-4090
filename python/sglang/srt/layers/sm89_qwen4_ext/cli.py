@@ -1,35 +1,38 @@
-"""One-command launcher for Qwen4-35B-A3B-FP8 on RTX 4090 48GB (SGLang P7-Turbo)."""
+"""One-command launcher for Qwen4-35B-A3B (NVFP4 & FP8) on single RTX 4090 48GB (SM89)."""
 
 from __future__ import annotations
 
 import argparse
 import os
 import sys
+from pathlib import Path
 
-DEFAULT_SM89_ENV: dict[str, str] = {
+DEFAULT_SM89_SHARED_ENV: dict[str, str] = {
     "PYTHONUNBUFFERED": "1",
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+    # Zero online quantization of target model weights
     "SGLANG_QWEN4_ONLINE_FP8_DENSE": "0",
     "SGLANG_QWEN4_ONLINE_FP8_MSE": "0",
-    "SGLANG_QWEN4_SM89_MOE": "1",
-    "SGLANG_QWEN4_SM89_MOE_V5": "1",
+    "SGLANG_QWEN4_SM89_HC_FP8": "0",
+    "SGLANG_QWEN4_FP8_LM_HEAD": "0",
+    # Shared SM89 P1-P8 + Dec 5 Nsight-guided kernels
     "SGLANG_QWEN4_SM89_QSA": "1",
     "SGLANG_QWEN4_SM89_QSA_TC_DEC": "1",
     "SGLANG_QSA_LAZY_HOST_KV": "0",
     "SGLANG_QSA_HOST_KV_SLOTS": "1048576",
     "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING": "1",
     "SGLANG_QWEN4_SM89_HC": "1",
-    "SGLANG_QWEN4_SM89_HC_FP8": "0",
     "SGLANG_QWEN4_SM89_HC_V2": "1",
     "SGLANG_QWEN4_SM89_HC_V4": "1",
     "SGLANG_QWEN4_SM89_GDN": "0",
-    "SGLANG_QWEN4_FP8_LM_HEAD": "0",
     "SGLANG_QWEN4_SM89_DFLASH_TC": "1",
     "SGLANG_QWEN4_SM89_DFLASH_ATTN": "1",
     "SGLANG_QWEN4_SM89_BF16_GEMV": "1",
     "SGLANG_QWEN4_SM89_BF16_LT": "1",
+    # FlashInfer SM89 GDN (FI-SM89-Opt) with FlashQLA v3 fallback
+    "SGLANG_QWEN4_SM89_FI_GDN": "1",
     "SGLANG_QWEN4_SM89_FLASHQLA_GDN": "1",
-    "SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT": "1",
+    # Safe DFlash2 CUDA Graph flags
     "SGLANG_OPT_DFLASH_AUX_GRAPH": "0",
     "SGLANG_OPT_DFLASH_COMMIT_METADATA": "0",
     "SGLANG_OPT_DFLASH_AUX_OVERLAP": "0",
@@ -37,30 +40,142 @@ DEFAULT_SM89_ENV: dict[str, str] = {
     "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY": "1",
 }
 
+# Backwards-compatible alias kept for callers importing DEFAULT_SM89_ENV directly.
+DEFAULT_SM89_ENV: dict[str, str] = {
+    **DEFAULT_SM89_SHARED_ENV,
+    "SGLANG_QWEN4_SM89_MOE": "1",
+    "SGLANG_QWEN4_SM89_MOE_V5": "1",
+    "SGLANG_QWEN4_SM89_NVFP4_MOE": "0",
+    "SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT": "1",
+}
+
+
+def _detect_nvfp4(model_path: str, quant_mode: str) -> bool:
+    if quant_mode == "nvfp4":
+        return True
+    if quant_mode == "fp8":
+        return False
+    p = Path(model_path)
+    for cfg_name in ("hf_quant_config.json", "config.json"):
+        cfg_path = p / cfg_name
+        if cfg_path.is_file():
+            try:
+                txt = cfg_path.read_text(encoding="utf-8", errors="ignore")
+                if "NVFP4" in txt or "nvfp4" in txt:
+                    return True
+            except OSError:
+                pass
+    return "nvfp4" in model_path.lower()
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sglang-qwen4-4090",
-        description="Launch Qwen4-35B-A3B-FP8 on RTX 4090 48GB with SM89 P1-P8 + ReplaySSM + DFlash2-FP8 + NVFP4 Radix Prefix Cache & Memory HiCache (665K GPU / 2.66M L1+L2).",
+        description=(
+            "Launch Qwen4-35B-A3B (NVFP4 or FP8, auto-detected) on single RTX 4090 48GB "
+            "with 12 SM89 CUDA extensions, FI-SM89-Opt FlashInfer SM89 GDN, ReplaySSM, "
+            "DFlash2-FP8, and NVFP4 Radix Prefix Cache / Memory HiCache."
+        ),
     )
-    parser.add_argument("--model-path", required=True, help="Path to Qwen4-35B-A3B-FP8 weights")
-    parser.add_argument("--draft-model-path", required=True, help="Path to Qwen4-35B-A3B-Dflash2-FP8 weights")
-    parser.add_argument("--served-model-name", default="Qwen4-35B-A3B-FP8")
+    parser.add_argument(
+        "--model-path",
+        required=True,
+        help="Path to Qwen4-35B-A3B-NVFP4 or Qwen4-35B-A3B-FP8 weights",
+    )
+    parser.add_argument(
+        "--draft-model-path",
+        required=True,
+        help="Path to Qwen4-35B-A3B-Dflash2-FP8 weights",
+    )
+    parser.add_argument(
+        "--quant-mode",
+        choices=["auto", "nvfp4", "fp8"],
+        default="auto",
+        help="Target checkpoint format (default: auto-detect from hf_quant_config.json / model path)",
+    )
+    parser.add_argument("--served-model-name", default=None)
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=30000)
-    parser.add_argument("--mem-fraction-static", type=float, default=0.93)
+    parser.add_argument(
+        "--mem-fraction-static",
+        type=float,
+        default=None,
+        help="Static GPU memory fraction (default: 0.91 for NVFP4, 0.93 for FP8)",
+    )
     parser.add_argument("--chunked-prefill-size", type=int, default=8192)
-    parser.add_argument("--max-running-requests", type=int, default=10)
-    parser.add_argument("--max-mamba-cache-size", type=int, default=48, help="GPU Mamba state slots (48 for HiCache/Radix, 10 with --disable-radix-cache)")
-    parser.add_argument("--hicache-ratio", type=float, default=3.0, help="Host RAM HiCache size ratio vs GPU KV/Mamba (0 to disable HiCache)")
-    parser.add_argument("--disable-radix-cache", action="store_true", help="Disable Radix Prefix Cache (for max Lazy-Host UVA capacity)")
+    parser.add_argument(
+        "--max-running-requests",
+        type=int,
+        default=None,
+        help="Max concurrent requests (default: 32 for NVFP4, 10 for FP8)",
+    )
+    parser.add_argument(
+        "--max-mamba-cache-size",
+        type=int,
+        default=None,
+        help="GPU Mamba state slots (default: 128 for NVFP4, 48 for FP8)",
+    )
+    parser.add_argument(
+        "--hicache-ratio",
+        type=float,
+        default=None,
+        help="Host RAM HiCache ratio vs GPU KV (default: 0.0 for NVFP4 [2.29M pure HBM], 3.0 for FP8 [2.66M L1+L2])",
+    )
+    parser.add_argument(
+        "--disable-radix-cache",
+        action="store_true",
+        help="Disable Radix Prefix Cache (for max Lazy-Host UVA capacity)",
+    )
     parser.add_argument("--context-length", type=int, default=1048576)
-    parser.add_argument("--host-kv-slots", type=int, default=1048576, help="Lazy-pinned host UVA cold NVFP4 KV slots (when HiCache is disabled)")
+    parser.add_argument(
+        "--host-kv-slots",
+        type=int,
+        default=1048576,
+        help="Lazy-pinned host UVA cold NVFP4 KV slots (when HiCache is disabled)",
+    )
     args, extra_args = parser.parse_known_args(argv)
 
+    is_nvfp4 = _detect_nvfp4(args.model_path, args.quant_mode)
+
+    served_model_name = args.served_model_name or (
+        "Qwen4-35B-A3B-NVFP4" if is_nvfp4 else "Qwen4-35B-A3B-FP8"
+    )
+    mem_fraction_static = (
+        args.mem_fraction_static
+        if args.mem_fraction_static is not None
+        else (0.91 if is_nvfp4 else 0.93)
+    )
+    max_running_requests = (
+        args.max_running_requests
+        if args.max_running_requests is not None
+        else (32 if is_nvfp4 else 10)
+    )
+    max_mamba_cache_size = (
+        args.max_mamba_cache_size
+        if args.max_mamba_cache_size is not None
+        else (128 if is_nvfp4 else 48)
+    )
+    hicache_ratio = (
+        args.hicache_ratio
+        if args.hicache_ratio is not None
+        else (0.0 if is_nvfp4 else 3.0)
+    )
+
     env = os.environ.copy()
-    for k, v in DEFAULT_SM89_ENV.items():
+    for k, v in DEFAULT_SM89_SHARED_ENV.items():
         env.setdefault(k, v)
+    if is_nvfp4:
+        env.setdefault("SGLANG_QWEN4_SM89_MOE", "0")
+        env.setdefault("SGLANG_QWEN4_SM89_MOE_V5", "0")
+        env.setdefault("SGLANG_QWEN4_SM89_NVFP4_MOE", "1")
+        env.setdefault("SGLANG_QWEN4_SM89_NVFP4_MOE_SPLIT", "4")
+        env.setdefault("SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT", "0")
+    else:
+        env.setdefault("SGLANG_QWEN4_SM89_MOE", "1")
+        env.setdefault("SGLANG_QWEN4_SM89_MOE_V5", "1")
+        env.setdefault("SGLANG_QWEN4_SM89_NVFP4_MOE", "0")
+        env.setdefault("SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT", "1")
+
     env["SGLANG_QSA_HOST_KV_SLOTS"] = str(args.host_kv_slots)
     env.setdefault("CUDA_HOME", "/usr/local/cuda")
 
@@ -74,21 +189,21 @@ def main(argv: list[str] | None = None) -> int:
         cache_args: list[str] = [
             "--disable-radix-cache",
             "--max-mamba-cache-size",
-            str(args.max_mamba_cache_size),
+            str(max_mamba_cache_size),
         ]
     else:
         cache_args = [
             "--mamba-radix-cache-strategy",
             "extra_buffer_lazy",
             "--max-mamba-cache-size",
-            str(args.max_mamba_cache_size),
+            str(max_mamba_cache_size),
         ]
-        if args.hicache_ratio > 0:
+        if hicache_ratio > 0:
             cache_args.extend(
                 [
                     "--enable-hierarchical-cache",
                     "--hicache-ratio",
-                    str(args.hicache_ratio),
+                    str(hicache_ratio),
                     "--hicache-size",
                     "0",
                     "--hicache-write-policy",
@@ -100,6 +215,19 @@ def main(argv: list[str] | None = None) -> int:
                 ]
             )
 
+    if "--cuda-graph-bs-decode" in extra_args:
+        cg_bs_args: list[str] = []
+    else:
+        base_tiers = (
+            (1, 2, 4, 6, 8, 10, 16, 24, 32)
+            if max_running_requests > 10
+            else (1, 2, 4, 6, 8, 10)
+        )
+        tiers = [bs for bs in base_tiers if bs <= max_running_requests]
+        if max_running_requests not in tiers:
+            tiers.append(max_running_requests)
+        cg_bs_args = ["--cuda-graph-bs-decode", *(str(x) for x in tiers)]
+
     cmd = [
         sys.executable,
         "-m",
@@ -108,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
         args.model_path,
         "--trust-remote-code",
         "--served-model-name",
-        args.served_model_name,
+        served_model_name,
         "--host",
         args.host,
         "--port",
@@ -116,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
         "--context-length",
         str(args.context_length),
         "--max-running-requests",
-        str(args.max_running_requests),
+        str(max_running_requests),
         "--kv-cache-dtype",
         "fp4_e4m3_block16",
         "--qsa-indexer-dtype",
@@ -133,7 +261,7 @@ def main(argv: list[str] | None = None) -> int:
         "--ple-offload-backend",
         "pinned",
         "--mem-fraction-static",
-        str(args.mem_fraction_static),
+        str(mem_fraction_static),
         "--chunked-prefill-size",
         str(args.chunked_prefill_size),
         *replay_args,
@@ -142,13 +270,7 @@ def main(argv: list[str] | None = None) -> int:
         "disabled",
         "--cuda-graph-backend-decode",
         "full",
-        "--cuda-graph-bs-decode",
-        "1",
-        "2",
-        "4",
-        "6",
-        "8",
-        "10",
+        *cg_bs_args,
         "--speculative-algorithm",
         "DFLASH",
         "--speculative-draft-model-path",

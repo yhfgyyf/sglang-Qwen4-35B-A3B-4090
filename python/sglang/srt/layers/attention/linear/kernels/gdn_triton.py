@@ -168,6 +168,55 @@ class TritonGDNKernel(LinearAttnKernelBase):
         query_start_loc: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
+        if (
+            os.environ.get("SGLANG_QWEN4_SM89_FI_GDN", "0") == "1"
+            and ssm_states is not None
+            and ssm_states.dtype == torch.bfloat16
+            and q.is_cuda
+            and q.dtype == torch.bfloat16
+            and q.dim() == 4
+            and q.shape[0] == 1
+            and q.shape[3] == 128
+            and v.shape[3] == 128
+            and cache_indices is not None
+            and query_start_loc is not None
+            and q.shape[1] == query_start_loc.shape[0] - 1
+            and not self._recurrent_kwargs.get("round_state_to_bf16", False)
+            and not getattr(self, "_sm89_fi_gdn_dec_unavailable", False)
+        ):
+            try:
+                from flashinfer.gdn_kernels.gdn_decode_bf16_state import (
+                    gated_delta_rule_mtp,
+                )
+            except ImportError as _exc:
+                self._sm89_fi_gdn_dec_unavailable = True
+                import logging as _lg
+
+                _lg.getLogger(__name__).warning(
+                    "[SM89-FI-GDN] flashinfer.gdn_kernels.gdn_decode_bf16_state unavailable (%s); falling back to Triton decode.",
+                    _exc,
+                )
+            else:
+                B = q.shape[1]
+                out_fi = torch.empty((B, 1, v.shape[2], 128), device=v.device, dtype=v.dtype)
+                gated_delta_rule_mtp(
+                    A_log.detach(),
+                    a.reshape(B, 1, v.shape[2]),
+                    dt_bias.detach(),
+                    1.0,
+                    20.0,
+                    q.reshape(B, 1, q.shape[2], 128),
+                    k.reshape(B, 1, k.shape[2], 128),
+                    v.reshape(B, 1, v.shape[2], 128),
+                    b.reshape(B, 1, v.shape[2]),
+                    initial_state_source=ssm_states,
+                    initial_state_indices=cache_indices[:B].to(torch.int32),
+                    scale=float(128.0 ** -0.5),
+                    output=out_fi,
+                    use_qk_l2norm_in_kernel=True,
+                )
+                return out_fi.transpose(0, 1)
+
         return fused_sigmoid_gating_delta_rule_update(
             A_log=A_log,
             dt_bias=dt_bias,
@@ -237,6 +286,62 @@ class TritonGDNKernel(LinearAttnKernelBase):
             # The external NPU kernel does not expose the optional write-back
             # control. Its existing behavior is equivalent to True.
             inplace_update_args = {}
+
+        # SM89-FI-GDN: Extreme-Optimized FlashInfer SM89 Qwen4 GDN Chunked Prefill
+        if (
+            os.environ.get("SGLANG_QWEN4_SM89_FI_GDN", "0") == "1"
+            and not getattr(self, "_sm89_fi_gdn_unavailable", False)
+            and out is None
+            and output_indices is None
+            and not kwargs.get("needs_track_state", False)
+            and kwargs.get("track_state") is None
+            and kwargs.get("chunk_indices") is None
+        ):
+            try:
+                from sglang.srt.layers.attention.linear.kernels.sm89_fi_gdn import (
+                    can_run_sm89_fi_gdn_prefill,
+                    sm89_fi_gdn_prefill,
+                )
+            except ImportError as _exc:
+                self._sm89_fi_gdn_unavailable = True
+                import logging as _lg
+
+                _lg.getLogger(__name__).warning(
+                    "[SM89-FI-GDN] CuTe-DSL prefill unavailable (%s); falling back to FlashQLA/Triton.",
+                    _exc,
+                )
+                can_run_sm89_fi_gdn_prefill = None
+
+            if can_run_sm89_fi_gdn_prefill is not None and can_run_sm89_fi_gdn_prefill(
+                q, k, v, g, beta, ssm_states, query_start_loc
+            ):
+                if not getattr(self, "_sm89_fi_gdn_logged", False):
+                    self._sm89_fi_gdn_logged = True
+                    import logging as _lg
+
+                    _lg.getLogger(__name__).info(
+                        "[SM89-FI-GDN] Extreme-Optimized FlashInfer SM89 GDN Prefill active! q=%s v=%s beta=%s state=%s idx=%s",
+                        tuple(q.shape),
+                        tuple(v.shape),
+                        beta.dtype,
+                        tuple(ssm_states.shape),
+                        cache_indices.dtype if cache_indices is not None else None,
+                    )
+                _o = sm89_fi_gdn_prefill(
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    ssm_states,
+                    cache_indices,
+                    query_start_loc,
+                    scale=float(k.shape[-1] ** -0.5),
+                    use_qk_l2norm_in_kernel=bool(use_qk_l2norm_in_kernel),
+                    inplace_update=bool(inplace_update),
+                    extend_seq_lens_cpu=kwargs.get("extend_seq_lens_cpu"),
+                )
+                return _o, None, None
 
         # SM89-P8-FLASHQLA-GDN: Fused SM89 GDN Chunked Prefill (FlashQLA algebraic reformulation + gate-driven CP)
         if (

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -2384,6 +2385,26 @@ def _compute_gemm1_alphas(
     return g1_alphas, g1_alphas_up
 
 
+_SM89_NVFP4_MOE_EXT = None
+
+
+def _get_sm89_nvfp4_moe_ext():
+    global _SM89_NVFP4_MOE_EXT
+    if _SM89_NVFP4_MOE_EXT is None:
+        from sglang.srt.layers.sm89_qwen4_ext import load_sm89_ext
+
+        _SM89_NVFP4_MOE_EXT = load_sm89_ext("nvfp4_moe")
+    return _SM89_NVFP4_MOE_EXT
+
+
+def _use_sm89_nvfp4_moe() -> bool:
+    return (
+        os.environ.get("SGLANG_QWEN4_SM89_NVFP4_MOE", "0") == "1"
+        and is_cuda()
+        and get_device_capability() == (8, 9)
+    )
+
+
 class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
     """
        MoE Method for FP4 Quantization with Blockscales and PerTensorScales
@@ -2399,12 +2420,28 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             raise ValueError(
                 "NVFP4 MoE LoRA requires --moe-runner-backend lora_marlin."
             )
+        self._use_sm89_nvfp4_moe = (
+            _use_sm89_nvfp4_moe()
+            and not self._lora_marlin
+            and (
+                moe_runner_backend.is_auto()
+                or moe_runner_backend.is_marlin()
+                or moe_runner_backend.is_triton()
+            )
+        )
+        self._sm89_m_split = int(
+            os.environ.get("SGLANG_QWEN4_SM89_NVFP4_MOE_SPLIT", "4")
+        )
         if (moe_runner_backend.is_auto() or moe_runner_backend.is_lora()) and is_cuda():
             capability = get_device_capability()
             use_marlin_fallback = (8, 0) <= capability < (10, 0)
         else:
             use_marlin_fallback = moe_runner_backend.is_marlin()
-        if not get_platform().is_blackwell and not use_marlin_fallback:
+        if (
+            not get_platform().is_blackwell
+            and not use_marlin_fallback
+            and not self._use_sm89_nvfp4_moe
+        ):
             raise ValueError(
                 "Current platform does not support NVFP4"
                 " quantization with the selected MoE backend. Please use "
@@ -2583,6 +2620,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         # rebinds the swizzled scales for every backend that reads them.
         skip_swizzled_blockscales = (
             self.enable_flashinfer_trtllm_moe
+            or self._use_sm89_nvfp4_moe
             or moe_runner_backend.is_flashinfer_megamoe()
             or moe_runner_backend.is_marlin()
             or moe_runner_backend.is_lora_marlin()
@@ -2757,6 +2795,34 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         if moe_runner_backend.is_lora_marlin():
             moe_runner_backend = MoeRunnerBackend.MARLIN
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
+        if self._use_sm89_nvfp4_moe:
+            # Repack once at load time into unified zero-extra-VRAM SM89 MMA-strip layout
+            # (same 3D shapes [E,N,K/2] + [E,N,K/16], 0 BF16 scale expansion, 51ms/40 layers).
+            ext = _get_sm89_nvfp4_moe_ext()
+            w13_mma, w13s_mma = ext.repack_nvfp4_weights(
+                layer.w13_weight.data.contiguous(),
+                layer.w13_weight_scale.data.contiguous(),
+            )
+            w2_mma, w2s_mma = ext.repack_nvfp4_weights(
+                layer.w2_weight.data.contiguous(),
+                layer.w2_weight_scale.data.contiguous(),
+            )
+            copy_or_rebind_param(layer, "w13_weight", w13_mma)
+            copy_or_rebind_param(layer, "w13_weight_scale", w13s_mma)
+            copy_or_rebind_param(layer, "w2_weight", w2_mma)
+            copy_or_rebind_param(layer, "w2_weight_scale", w2s_mma)
+            copy_or_rebind_param(
+                layer,
+                "w13_weight_scale_2",
+                layer.w13_weight_scale_2.to(torch.float32).contiguous(),
+            )
+            copy_or_rebind_param(
+                layer,
+                "w2_weight_scale_2",
+                layer.w2_weight_scale_2.to(torch.float32).contiguous(),
+            )
+            return
+
         if moe_runner_backend.is_marlin():
             # Marlin supports only a single shared w1/w3 weight scale, so collapse
             # the gate/up columns to the gate scale here. Other backends keep the
@@ -3139,6 +3205,11 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         self.moe_runner_config = moe_runner_config
         moe_runner_backend = get_moe_runner_backend()
 
+        if self._use_sm89_nvfp4_moe:
+            self._moe_runner_backend = MoeRunnerBackend.MARLIN
+            self.runner = None
+            return
+
         if moe_runner_backend.is_auto():
             # FlashInfer's TRT-LLM FP4 MoE kernels target SM10x only; SM12x
             # (RTX PRO 6000, RTX 5090, GB10) fails at load, so it also gets Marlin.
@@ -3260,6 +3331,62 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 ),
             )
             return self.runner.run(dispatch_output, quant_info)
+
+        if self._use_sm89_nvfp4_moe:
+            from sglang.srt.layers.moe.token_dispatcher.standard import (
+                StandardCombineInput,
+            )
+
+            hs = dispatch_output.hidden_states
+            topk_output = dispatch_output.topk_output
+            if not hasattr(topk_output, "topk_weights"):
+                from sglang.srt.layers.moe.moe_runner.marlin import (
+                    _fused_unpack_packed_topk,
+                )
+
+                topk_ids, topk_weights = _fused_unpack_packed_topk(
+                    topk_output.packed_topk_ids
+                )
+            else:
+                topk_weights, topk_ids, _ = topk_output
+
+            hs_c = hs if hs.is_contiguous() else hs.contiguous()
+            tw = (
+                topk_weights
+                if (
+                    topk_weights.dtype == torch.float32
+                    and topk_weights.is_contiguous()
+                )
+                else topk_weights.to(torch.float32).contiguous()
+            )
+            rsf = self.moe_runner_config.routed_scaling_factor
+            if rsf not in (None, 1.0):
+                tw = tw * float(rsf)
+            ti = (
+                topk_ids
+                if (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous())
+                else topk_ids.to(torch.int32).contiguous()
+            )
+
+            ext = _get_sm89_nvfp4_moe_ext()
+            out_sm89 = ext.nvfp4_moe_forward(
+                hs_c,
+                layer.w13_weight,
+                layer.w13_weight_scale,
+                layer.w13_weight_scale_2,
+                layer.w2_weight,
+                layer.w2_weight_scale,
+                layer.w2_weight_scale_2,
+                tw,
+                ti,
+                self._sm89_m_split,
+            )
+            if self.moe_runner_config.inplace:
+                hs.copy_(out_sm89)
+                output = hs
+            else:
+                output = out_sm89
+            return StandardCombineInput(hidden_states=output)
 
         if moe_runner_backend.is_marlin():
             quant_info = self.get_marlin_quant_info(layer)

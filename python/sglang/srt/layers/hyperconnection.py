@@ -448,11 +448,33 @@ class GatedResidual(nn.Module):
             and self.input_mix_weight_up.weight.dtype == torch.bfloat16
             and (sm89_ext := _get_sm89_p3_hc_ext()) is not None
         ):
-            mixed_input = sm89_ext.sm89_hc_mix(
-                hyper_input_normed,
-                self.input_mix_weight_down.weight,
-                self.input_mix_weight_up.weight,
-            )
+            import os as _os
+            if (
+                hyper_input_normed.shape[0] >= 4096
+                and hasattr(sm89_ext, "sm89_hc_mix_up_fuse")
+                and _os.environ.get("SGLANG_QWEN4_SM89_BF16_LT", "0") == "1"
+            ):
+                from sglang.srt.layers.sm89_qwen4_p5_helpers import get_p8_bf16_ext
+                _p8b = get_p8_bf16_ext()
+                if _p8b is not None:
+                    _h = _p8b.bf16_lt_linear(
+                        hyper_input_normed, self.input_mix_weight_down.weight
+                    )
+                    mixed_input = sm89_ext.sm89_hc_mix_up_fuse(
+                        _h, self.input_mix_weight_up.weight, hyper_input_normed
+                    )
+                else:
+                    mixed_input = sm89_ext.sm89_hc_mix(
+                        hyper_input_normed,
+                        self.input_mix_weight_down.weight,
+                        self.input_mix_weight_up.weight,
+                    )
+            else:
+                mixed_input = sm89_ext.sm89_hc_mix(
+                    hyper_input_normed,
+                    self.input_mix_weight_down.weight,
+                    self.input_mix_weight_up.weight,
+                )
         elif fused_hc_mix_supported(
             hyper_input_normed,
             self.input_mix_weight_down.weight,

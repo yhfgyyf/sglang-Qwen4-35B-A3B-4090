@@ -1,29 +1,65 @@
 #!/usr/bin/env bash
-# Optimized single RTX 4090 48GB launcher for Qwen4-35B-A3B-FP8 + DFlash2-FP8 + NVFP4 Radix Prefix Cache & Memory HiCache
+# Optimized single RTX 4090 48GB launcher for Qwen4-35B-A3B (NVFP4 & FP8, auto-detected)
+# Includes: 12 zero-spill SM89 CUDA extensions + FI-SM89-Opt FlashInfer SM89 GDN + DFlash2-FP8 + ReplaySSM
 set -euo pipefail
 
-MODEL_PATH="${MODEL_PATH:-/path/to/Qwen4-35B-A3B-FP8}"
+MODEL_PATH="${MODEL_PATH:-/path/to/Qwen4-35B-A3B-NVFP4}"
 DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:-/path/to/Qwen4-35B-A3B-Dflash2-FP8}"
+QUANT_MODE="${QUANT_MODE:-auto}" # auto | nvfp4 | fp8
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-30000}"
-MEM_FRAC="${MEM_FRAC:-0.93}"
 CHUNK_SIZE="${CHUNK_SIZE:-8192}"
-MAX_REQS="${MAX_REQS:-10}"
-MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-48}"
-ENABLE_HICACHE="${ENABLE_HICACHE:-1}"
-HICACHE_RATIO="${HICACHE_RATIO:-3.0}"
 DISABLE_RADIX_CACHE="${DISABLE_RADIX_CACHE:-0}"
 HOST_KV_SLOTS="${HOST_KV_SLOTS:-1048576}"
+
+# Auto-detect NVFP4 vs FP8 checkpoint
+IS_NVFP4=0
+if [[ "${QUANT_MODE}" == "nvfp4" ]]; then
+  IS_NVFP4=1
+elif [[ "${QUANT_MODE}" == "fp8" ]]; then
+  IS_NVFP4=0
+else
+  if [[ -f "${MODEL_PATH}/hf_quant_config.json" ]] && grep -qi "nvfp4" "${MODEL_PATH}/hf_quant_config.json"; then
+    IS_NVFP4=1
+  elif [[ "${MODEL_PATH,,}" == *"nvfp4"* ]]; then
+    IS_NVFP4=1
+  fi
+fi
+
+if [[ "${IS_NVFP4}" == "1" ]]; then
+  SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen4-35B-A3B-NVFP4}"
+  MEM_FRAC="${MEM_FRAC:-0.91}"
+  MAX_REQS="${MAX_REQS:-32}"
+  MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-128}"
+  ENABLE_HICACHE="${ENABLE_HICACHE:-0}"
+  HICACHE_RATIO="${HICACHE_RATIO:-2.0}"
+  CG_BS_DECODE=(1 2 4 6 8 10 16 24 32)
+  export SGLANG_QWEN4_SM89_MOE="${SGLANG_QWEN4_SM89_MOE:-0}"
+  export SGLANG_QWEN4_SM89_MOE_V5="${SGLANG_QWEN4_SM89_MOE_V5:-0}"
+  export SGLANG_QWEN4_SM89_NVFP4_MOE="${SGLANG_QWEN4_SM89_NVFP4_MOE:-1}"
+  export SGLANG_QWEN4_SM89_NVFP4_MOE_SPLIT="${SGLANG_QWEN4_SM89_NVFP4_MOE_SPLIT:-4}"
+  export SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT="${SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT:-0}"
+else
+  SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen4-35B-A3B-FP8}"
+  MEM_FRAC="${MEM_FRAC:-0.93}"
+  MAX_REQS="${MAX_REQS:-10}"
+  MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-48}"
+  ENABLE_HICACHE="${ENABLE_HICACHE:-1}"
+  HICACHE_RATIO="${HICACHE_RATIO:-3.0}"
+  CG_BS_DECODE=(1 2 4 6 8 10)
+  export SGLANG_QWEN4_SM89_MOE="${SGLANG_QWEN4_SM89_MOE:-1}"
+  export SGLANG_QWEN4_SM89_MOE_V5="${SGLANG_QWEN4_SM89_MOE_V5:-1}"
+  export SGLANG_QWEN4_SM89_NVFP4_MOE="${SGLANG_QWEN4_SM89_NVFP4_MOE:-0}"
+  export SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT="${SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT:-1}"
+fi
 
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export PYTHONUNBUFFERED=1
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
-# SM89 P1-P8 Optimizations (zero online quantization of target model weights!)
+# Shared SM89 Optimizations (zero online quantization of target model weights!)
 export SGLANG_QWEN4_ONLINE_FP8_DENSE="${SGLANG_QWEN4_ONLINE_FP8_DENSE:-0}"
 export SGLANG_QWEN4_ONLINE_FP8_MSE="${SGLANG_QWEN4_ONLINE_FP8_MSE:-0}"
-export SGLANG_QWEN4_SM89_MOE="${SGLANG_QWEN4_SM89_MOE:-1}"
-export SGLANG_QWEN4_SM89_MOE_V5="${SGLANG_QWEN4_SM89_MOE_V5:-1}"
 export SGLANG_QWEN4_SM89_QSA="${SGLANG_QWEN4_SM89_QSA:-1}"
 export SGLANG_QWEN4_SM89_QSA_TC_DEC="${SGLANG_QWEN4_SM89_QSA_TC_DEC:-1}"
 export SGLANG_QSA_LAZY_HOST_KV="${SGLANG_QSA_LAZY_HOST_KV:-0}"
@@ -39,8 +75,8 @@ export SGLANG_QWEN4_SM89_DFLASH_TC="${SGLANG_QWEN4_SM89_DFLASH_TC:-1}"
 export SGLANG_QWEN4_SM89_DFLASH_ATTN="${SGLANG_QWEN4_SM89_DFLASH_ATTN:-1}"
 export SGLANG_QWEN4_SM89_BF16_GEMV="${SGLANG_QWEN4_SM89_BF16_GEMV:-1}"
 export SGLANG_QWEN4_SM89_BF16_LT="${SGLANG_QWEN4_SM89_BF16_LT:-1}"
+export SGLANG_QWEN4_SM89_FI_GDN="${SGLANG_QWEN4_SM89_FI_GDN:-1}"
 export SGLANG_QWEN4_SM89_FLASHQLA_GDN="${SGLANG_QWEN4_SM89_FLASHQLA_GDN:-1}"
-export SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT="${SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT:-1}"
 
 # Safe DFlash2 CUDA Graph flags
 export SGLANG_OPT_DFLASH_AUX_GRAPH=0
@@ -69,7 +105,7 @@ fi
 exec python3 -m sglang.launch_server \
   --model-path "${MODEL_PATH}" \
   --trust-remote-code \
-  --served-model-name Qwen4-35B-A3B-FP8 \
+  --served-model-name "${SERVED_MODEL_NAME}" \
   --host "${HOST}" --port "${PORT}" \
   --context-length 1048576 \
   --max-running-requests "${MAX_REQS}" \
@@ -87,7 +123,7 @@ exec python3 -m sglang.launch_server \
   "${CACHE_ARGS[@]}" \
   --cuda-graph-backend-prefill disabled \
   --cuda-graph-backend-decode full \
-  --cuda-graph-bs-decode 1 2 4 6 8 10 \
+  --cuda-graph-bs-decode "${CG_BS_DECODE[@]}" \
   --speculative-algorithm DFLASH \
   --speculative-draft-model-path "${DRAFT_MODEL_PATH}" \
   --speculative-num-draft-tokens 8 \

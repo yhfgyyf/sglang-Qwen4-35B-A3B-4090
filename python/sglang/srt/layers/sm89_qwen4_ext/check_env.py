@@ -66,6 +66,19 @@ def main(argv: list[str] | None = None) -> int:
         print("sgl_kernel: OK")
     except Exception as exc:
         print(f"sgl_kernel: MISSING ({exc})")
+    try:
+        import flashinfer
+        from flashinfer.gdn_kernels.gdn_decode_bf16_state import gated_delta_rule_mtp  # noqa: F401
+        print(f"FlashInfer: {getattr(flashinfer, '__version__', 'unknown')} (gdn_decode_bf16_state OK)")
+    except Exception as exc:
+        print(f"FlashInfer: WARN ({exc}) — install flashinfer-python>=0.7.4 (e.g. 0.7.6.post1)")
+    try:
+        import cutlass.cute  # noqa: F401
+        import tvm_ffi  # noqa: F401
+        from sglang.srt.layers.attention.linear.kernels import sm89_fi_gdn  # noqa: F401
+        print("FI-SM89-Opt: OK (CuTe-DSL + TVM-FFI + sm89_fi_gdn ready)")
+    except Exception as exc:
+        print(f"FI-SM89-Opt: WARN ({exc}) — will fall back to FlashQLA v3")
 
     if not torch.cuda.is_available():
         print("[FAIL] CUDA is not available.")
@@ -114,8 +127,8 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"GEMM   : [SKIP] GPU memory busy ({type(exc).__name__}); stop active GPU job to run GEMM probe")
 
-    # Load all 11 SM89 extensions
-    print("SM89 Extensions:")
+    # Load all 12 SM89 extensions (P1-P8 + NVFP4 MoE)
+    print(f"SM89 Extensions ({len(EXTENSION_SPECS)}):")
     for key in EXTENSION_SPECS:
         mod = load_sm89_ext(key)
         if mod is None:
