@@ -8,6 +8,7 @@ import sys
 
 DEFAULT_SM89_ENV: dict[str, str] = {
     "PYTHONUNBUFFERED": "1",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "SGLANG_QWEN4_ONLINE_FP8_DENSE": "0",
     "SGLANG_QWEN4_ONLINE_FP8_MSE": "0",
     "SGLANG_QWEN4_SM89_MOE": "1",
@@ -40,19 +41,19 @@ DEFAULT_SM89_ENV: dict[str, str] = {
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sglang-qwen4-4090",
-        description="Launch Qwen4-35B-A3B-FP8 on RTX 4090 48GB with SM89 P1-P8 + DFlash2-FP8 + NVFP4 Radix Prefix Cache & Memory HiCache (1.64M L1+L2).",
+        description="Launch Qwen4-35B-A3B-FP8 on RTX 4090 48GB with SM89 P1-P8 + ReplaySSM + DFlash2-FP8 + NVFP4 Radix Prefix Cache & Memory HiCache (665K GPU / 2.66M L1+L2).",
     )
     parser.add_argument("--model-path", required=True, help="Path to Qwen4-35B-A3B-FP8 weights")
     parser.add_argument("--draft-model-path", required=True, help="Path to Qwen4-35B-A3B-Dflash2-FP8 weights")
     parser.add_argument("--served-model-name", default="Qwen4-35B-A3B-FP8")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=30000)
-    parser.add_argument("--mem-fraction-static", type=float, default=0.94)
+    parser.add_argument("--mem-fraction-static", type=float, default=0.93)
     parser.add_argument("--chunked-prefill-size", type=int, default=8192)
     parser.add_argument("--max-running-requests", type=int, default=10)
-    parser.add_argument("--max-mamba-cache-size", type=int, default=48, help="GPU Mamba state slots (48 for HiCache, 24 with host-only Mamba checkpoint, 10 with --disable-radix-cache)")
-    parser.add_argument("--hicache-ratio", type=float, default=4.0, help="Host RAM HiCache size ratio vs GPU KV/Mamba (0 to disable HiCache)")
-    parser.add_argument("--disable-radix-cache", action="store_true", help="Disable Radix Prefix Cache (for max 480K GPU + 1.05M Lazy-Host UVA capacity)")
+    parser.add_argument("--max-mamba-cache-size", type=int, default=48, help="GPU Mamba state slots (48 for HiCache/Radix, 10 with --disable-radix-cache)")
+    parser.add_argument("--hicache-ratio", type=float, default=3.0, help="Host RAM HiCache size ratio vs GPU KV/Mamba (0 to disable HiCache)")
+    parser.add_argument("--disable-radix-cache", action="store_true", help="Disable Radix Prefix Cache (for max Lazy-Host UVA capacity)")
     parser.add_argument("--context-length", type=int, default=1048576)
     parser.add_argument("--host-kv-slots", type=int, default=1048576, help="Lazy-pinned host UVA cold NVFP4 KV slots (when HiCache is disabled)")
     args, extra_args = parser.parse_known_args(argv)
@@ -62,6 +63,12 @@ def main(argv: list[str] | None = None) -> int:
         env.setdefault(k, v)
     env["SGLANG_QSA_HOST_KV_SLOTS"] = str(args.host_kv_slots)
     env.setdefault("CUDA_HOME", "/usr/local/cuda")
+
+    replay_args: list[str] = (
+        []
+        if "--enable-linear-replayssm-spec" in extra_args
+        else ["--enable-linear-replayssm-spec"]
+    )
 
     if args.disable_radix_cache:
         cache_args: list[str] = [
@@ -129,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
         str(args.mem_fraction_static),
         "--chunked-prefill-size",
         str(args.chunked_prefill_size),
+        *replay_args,
         *cache_args,
         "--cuda-graph-backend-prefill",
         "disabled",

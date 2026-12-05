@@ -6,17 +6,18 @@ MODEL_PATH="${MODEL_PATH:-/path/to/Qwen4-35B-A3B-FP8}"
 DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:-/path/to/Qwen4-35B-A3B-Dflash2-FP8}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-30000}"
-MEM_FRAC="${MEM_FRAC:-0.94}"
+MEM_FRAC="${MEM_FRAC:-0.93}"
 CHUNK_SIZE="${CHUNK_SIZE:-8192}"
 MAX_REQS="${MAX_REQS:-10}"
 MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-48}"
 ENABLE_HICACHE="${ENABLE_HICACHE:-1}"
-HICACHE_RATIO="${HICACHE_RATIO:-4.0}"
+HICACHE_RATIO="${HICACHE_RATIO:-3.0}"
 DISABLE_RADIX_CACHE="${DISABLE_RADIX_CACHE:-0}"
 HOST_KV_SLOTS="${HOST_KV_SLOTS:-1048576}"
 
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export PYTHONUNBUFFERED=1
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
 # SM89 P1-P8 Optimizations (zero online quantization of target model weights!)
 export SGLANG_QWEN4_ONLINE_FP8_DENSE="${SGLANG_QWEN4_ONLINE_FP8_DENSE:-0}"
@@ -82,6 +83,7 @@ exec python3 -m sglang.launch_server \
   --ple-offload-backend pinned \
   --mem-fraction-static "${MEM_FRAC}" \
   --chunked-prefill-size "${CHUNK_SIZE}" \
+  --enable-linear-replayssm-spec \
   "${CACHE_ARGS[@]}" \
   --cuda-graph-backend-prefill disabled \
   --cuda-graph-backend-decode full \

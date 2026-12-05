@@ -7,7 +7,7 @@
 
 **[English](README.md)** | **中文**
 
-基于 [**SGLang**](https://github.com/sgl-project/sglang)（Qwen4 day-0 commit `b69214f35`）深度定制的单卡 **RTX 4090 48GB (`sm_89`)** 极限推理分支，面向 **`Qwen4-35B-A3B-FP8`**（纯文本 + 原生 BF16 视觉多模态，**不对主模型本身权重做任何在线量化**）：256 专家全驻留 GPU、定制 SM89 CUDA 算子、**DFlash2-FP8** 投机解码与原生 **NVFP4 + QSA + Mamba 前缀缓存及内存 HiCache（L1+L2 总容量 `1.64M` tokens）**。
+基于 [**SGLang**](https://github.com/sgl-project/sglang)（Qwen4 day-0 commit `b69214f35`）深度定制的单卡 **RTX 4090 48GB (`sm_89`)** 极限推理分支，面向 **`Qwen4-35B-A3B-FP8`**（纯文本 + 原生 BF16 视觉多模态，**不对主模型本身权重做任何在线量化**）：256 专家全驻留 GPU、定制 SM89 CUDA 算子、**DFlash2-FP8** 投机解码、**ReplaySSM**（省 `2.46 GB` 显存并将 B=10 步耗时降至 `27.6 ms`）与原生 **NVFP4 + QSA + Mamba 前缀缓存及内存 HiCache（`665K` GPU / `2.66M` L1+L2 容量）**。
 
 ---
 
@@ -15,13 +15,13 @@
 
 | 测试场景 | 基线 SGLang | **本项目（原版权重）** | 提速 |
 |---|---:|---:|---:|
-| **单并发冷 Prefill**（20K–48K 长文） | `1,950 tok/s` | **`20,140 tok/s`**（峰值 `20,733 tok/s`，**零主模型量化**） | **10.3×** |
-| **前缀缓存 TTFT**（48.5K 长文命中） | `~24.8 s`（冷算） | **`47.5 ms`**（L1 GPU 命中）/ **`70.1 ms`**（L2 内存 HiCache 重载） | **较冷算提速 36–53×** |
-| **单并发 Decode (B=1)** | `33.5 tok/s` | **`203.1 tok/s`** 均速（`14.0 ms/步`，高命中可达 `380–530 tok/s`） | **6.1–15.8×** |
-| **10 并发稳态 Decode (B=10)** | `~123 tok/s` | **`664–860+ tok/s`**（`39.2 ms/步`，全量 CUDA Graph） | **5.4–7.0×+** |
-| **前缀缓存 L1+L2 总容量** | `1.05M`（伴随专家换页） | **`1,644,864 tokens`**（GPU 热 NVFP4 `329K` + 内存 HiCache `1.32M` + `241` Mamba 状态槽） | **零换页** |
+| **单并发冷 Prefill**（20K–48K 长文） | `1,950 tok/s` | **`20,140 tok/s`** 均速（峰值 **`20,733 tok/s`**，**零主模型量化**） | **10.3–10.6×** |
+| **前缀缓存 TTFT**（48.5K / 434K） | `~24.8 s`（48.5K 冷算） | **`47.5 ms`** L1 / **`70.1 ms`** L2 内存（48.5K）；**`212.9 ms`** L1（434K） | **较冷算提速 36–113×** |
+| **单并发 Decode (B=1)** | `33.5 tok/s` | **最高 `530.4 tok/s`**（`13.4–14.0 ms/步`，常规 `203–380 tok/s`，634K 纯 HBM 达 `245.6 tok/s`） | **6.1–15.8×** |
+| **10 并发 Decode (B=10)** | `~123 tok/s` | **最高 `2,462.5 tok/s`**（开启 ReplaySSM 仅 `27.6 ms/步`，全量 CUDA Graph） | **最高 20.0×** |
+| **KV Cache 容量（纯 HBM / L1+L2）** | `1.05M`（伴随专家换页） | **`665,088` GPU HBM** / **`2.66M` HiCache**（或 **`~1.66M–1.86M`** Lazy-Host UVA） | **零换页** |
 
-核心优化：消除 `paged_experts` PCIe 换页（256 专家全 GPU 常驻）、不量化主模型任何原始权重（dense/visual/HC/`lm_head` 全保持原版 BF16）、原生支持 **NVFP4 (`fp4_e4m3_block16` + 块缩放因子) + QSA Indexer + Mamba 统一 Radix 前缀缓存与内存 HiCache**、Decode/Verify/Draft 全链路 CUDA Graph（GPU 有效忙碌 `98.2%–99.1%`）、11 个全 0-spill 定制 SM89 算子——含解锁 4090 大 Tile `256×128` BF16 `cuBLASLt` GEMM（L2 `94%→70%`、TC `61%→91–95%`）、参考 [**QwenLM/FlashQLA**](https://github.com/QwenLM/FlashQLA) 的 SM89 融合 GDN Chunked Prefill（较 FLA Triton 提速 `2.60×`）、0-spill FP32 累加 `moe_decode_v5`（`93.9%` DRAM）、`qsa_decode_nvfp4_tc_split`、`dflash_draft_splitkv_bf16`、融合 `silu_mul_quant_fp8_g128` 及 `DFlashDraftKVRing`。
+核心优化：消除 `paged_experts` PCIe 换页（256 专家全 GPU 常驻）、不量化主模型任何原始权重（dense/visual/HC/`lm_head` 全保持原版 BF16）、开启 **`--enable-linear-replayssm-spec`**（净省 `2.46 GB` 显存，L1 纯 HBM KV 翻倍 `329K→665K`，B=10 步耗时从 `39.2→27.6 ms`）、原生支持 **NVFP4 (`fp4_e4m3_block16` + 块缩放因子) + QSA Indexer + Mamba 统一 Radix 前缀缓存与内存 HiCache**、Decode/Verify/Draft 全链路 CUDA Graph（GPU 有效忙碌 `98.2%–99.1%`）、11 个全 0-spill 定制 SM89 算子——含解锁 4090 大 Tile `256×128` BF16 `cuBLASLt` GEMM（L2 `94%→70%`、TC `61%→91–95%`）、参考 [**QwenLM/FlashQLA**](https://github.com/QwenLM/FlashQLA) 的 SM89 融合 GDN Chunked Prefill（较 FLA Triton 提速 `2.60×`）、0-spill FP32 累加 `moe_decode_v5`（`93.9%` DRAM）、`qsa_decode_nvfp4_tc_split`、`dflash_draft_splitkv_bf16`、融合 `silu_mul_quant_fp8_g128` 及 `DFlashDraftKVRing`。
 
 ---
 
@@ -59,7 +59,7 @@ modelscope download --model yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8 --local_dir ./mode
 
 ## 3. 环境安装
 
-硬件与环境要求：Linux x86_64、已解锁的 **RTX 4090 48GB** (`sm_89`)、**60GB+ 主机内存**（用于 PLE N-gram 锁页表与惰性 Host KV）、Python 3.12、CUDA 12.8/13.0、PyTorch（含 `sglang-kernel` 与 `triton`）。
+硬件与环境要求：Linux x86_64、已解锁的 **RTX 4090 48GB** (`sm_89`)、**60GB+ 主机内存**（用于 PLE N-gram 锁页表与内存 HiCache / 惰性 Host UVA）、Python 3.12、CUDA 12.8/13.0、PyTorch（含 `sglang-kernel` 与 `triton`）。
 
 ### 方式 A：直接安装 Release 预编译 `.whl`（推荐）
 
@@ -92,69 +92,60 @@ sglang-qwen4-check-env
 
 ## 4. 启动 Server
 
-提供三种 KV / 前缀缓存启动模式（均保留 `10` 并发、`bs=[1,2,4,6,8,10]` 全量 CUDA Graph 与零主模型量化）：
+默认启动参数已切换为 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` + `--mem-fraction-static 0.93` + `--enable-linear-replayssm-spec`（净省 `2.46 GB` 显存，纯 GPU HBM KV 翻倍至 `665K`，B=10 步耗时从 `39.2→27.6 ms`，且通过 10 并发突发 / 634K 长文 / 1080p 视觉 4/4 极限压测，最低显存余量 `>=647 MiB`、零 OOM）。以下两种模式均支持 `10` 并发、`bs=[1,2,4,6,8,10]` 全量 CUDA Graph 与零主模型量化：
 
-| 启动模式 | 活跃上下文上限 | 前缀缓存总容量（KV / Mamba） | 适用场景 |
-|---|---:|---:|---|
-| **方式 1：内存 HiCache（默认推荐）** | `329K` 纯 HBM | `1.64M`（`329K` GPU + `1.32M` 内存）/ `241` Mamba | 多轮对话、代码 Agent、共享前缀，TTFT 最低（`47–70 ms`）且 Decode 满血 HBM |
-| **方式 2：HiCache + Host-Only Mamba** | `~430K` 纯 HBM | `~2.1M`（`~430K` GPU + `~1.7M` 内存）/ `~96` Mamba | 单条/活跃上下文需达 `330K–430K`，同时保留内存 HiCache |
-| **方式 3：Lazy-Pinned Host UVA** | `1.32M–1.53M`（GPU+UVA） | `274K` GPU + `1.05M` UVA（开 Radix）或 `480K` + `1.05M`（关 Radix） | 单条 `500K–1M` 超长输入、`10×105K` 互不共享并发、开机 `0 B` 锁页内存 |
+> **提示**：`scripts/launch_server.sh` 与源码安装版 `sglang-qwen4-4090` 已内置上述默认参数；下方 CLI 命令显式带上对应参数，可直接兼容已发布的 `v1.0.0` `.whl` 包，无需重新打包或重装。
+
+### 上下文长度与并发能力对比：内存 HiCache vs. Lazy-Host UVA
+
+| 对比维度 | **方式 1：内存 HiCache（默认推荐）** | **方式 2：Lazy-Pinned Host UVA** |
+|---|---|---|
+| **单条活跃上下文上限** | 最高 **`665K`** 纯 GPU HBM（实测 `634K` 达 `245.6 tok/s`，大海捞针精确命中） | 最高 **`1M`** 单条输入（`~610K–816K` GPU 热区 + `1.05M` UVA） |
+| **KV / 前缀缓存总容量** | **`2.66M`**（`665K` GPU L1 + `2.00M` 内存 L2）+ **`193`** Mamba 槽位（`48` GPU + `145` 内存） | **`~1.66M`**（`~610K` GPU + `1.05M` UVA，开 Radix）或 **`~1.86M`**（`~816K` GPU + `1.05M` UVA，关 Radix） |
+| **10 并发（共享前缀）** | **最快**——10 并发复用 1 份 HBM KV（最高 **`2,462.5 tok/s`**），L1/L2 前缀命中 TTFT 仅 `47–70 ms` | 开启 Radix 时可用（仅 `48` 个 GPU Mamba 槽位，无 L2 内存前缀缓存） |
+| **10 并发（互不共享独立长文）** | 单并发约 **`~66K/条`** 可同时在 GPU 运行（活跃总计 `665K`），超出后自动排队 | 最高 **`10×105K`（`1.05M` 活跃 tokens）**同时并发无需排队 |
+| **Decode 速度与开机内存占用** | **始终 100% 纯 HBM 满速**；启动预分配约 `16.9 GB` 主机内存（`--hicache-ratio 3.0`） | GPU 热区满速，溢出至 UVA 的冷槽需跨 PCIe 读取；**开机 `0 B` 锁页内存** |
+| **适用场景** | 多轮对话、代码 Agent、RAG / 共享系统提示词、高吞吐在线服务（活跃 `<=665K`） | 单条 `700K–1M` 超长文档、`10×100K` 完全不共享并发、低主机内存环境 |
 
 ### 方式 1：原生 NVFP4 前缀缓存 + 内存 HiCache（默认推荐）
 
 ```bash
-# 一键命令启动（pip install 后直接可用）
-sglang-qwen4-4090 \
+# 一键命令启动（直接兼容 Release v1.0.0 whl 包及源码安装）
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True sglang-qwen4-4090 \
   --model-path ./models/Qwen4-35B-A3B-FP8 \
   --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
+  --mem-fraction-static 0.93 --hicache-ratio 3.0 \
+  --enable-linear-replayssm-spec \
   --host 0.0.0.0 --port 30000
 
-# 或使用启动脚本
+# 或使用启动脚本（已默认内置 mem=0.93、expandable_segments、ReplaySSM 与 hicache-ratio=3.0）
 MODEL_PATH=./models/Qwen4-35B-A3B-FP8 \
 DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-Dflash2-FP8 \
 PORT=30000 bash scripts/launch_server.sh
 ```
 
-### 方式 2：内存 HiCache + Host-Only Mamba 检查点（活跃 GPU KV 扩至 `~430K`）
+### 方式 2：Lazy-Pinned Host UVA 双层 KV（支持单条 `1M` / `10×105K` 互不共享并发）
 
-通过 `SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1` 将 Mamba Radix 检查点直接存放于宿主机内存，从而可将 `--max-mamba-cache-size` 缩减至 `24`（`ratio=2`，依然支持满额 10 并发），额外腾出 `~0.77 GiB` 显存给 L1 GPU 热 KV：
-
-```bash
-# 一键命令启动
-SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1 sglang-qwen4-4090 \
-  --model-path ./models/Qwen4-35B-A3B-FP8 \
-  --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
-  --max-mamba-cache-size 24 --hicache-ratio 4.0 \
-  --host 0.0.0.0 --port 30000
-
-# 或使用启动脚本
-SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1 \
-MAX_MAMBA_CACHE_SIZE=24 HICACHE_RATIO=4.0 \
-MODEL_PATH=./models/Qwen4-35B-A3B-FP8 \
-DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-Dflash2-FP8 \
-PORT=30000 bash scripts/launch_server.sh
-```
-
-### 方式 3：Lazy-Pinned Host UVA 双层 KV（支持单条 `1M` / `10×105K` 并发）
-
-开启 `SGLANG_QSA_LAZY_HOST_KV=1` 并关闭 HiCache，开机 `0 B` 锁页内存，活跃 KV 超出显存时按需惰性映射至宿主机内存零拷贝 UVA：
+开启 `SGLANG_QSA_LAZY_HOST_KV=1` 并关闭 HiCache（`--hicache-ratio 0`），开机 `0 B` 锁页内存，活跃 KV 超出显存热区时按需惰性映射至宿主机内存零拷贝 UVA：
 
 ```bash
-# 一键命令启动（保留 GPU Radix 前缀缓存：274K GPU 热 KV + 1.05M UVA = 1.32M）
-SGLANG_QSA_LAZY_HOST_KV=1 sglang-qwen4-4090 \
+# 一键命令启动（保留 GPU Radix 前缀缓存：~610K GPU 热区 + 1.05M UVA = ~1.66M 活跃 KV）
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True SGLANG_QSA_LAZY_HOST_KV=1 sglang-qwen4-4090 \
   --model-path ./models/Qwen4-35B-A3B-FP8 \
   --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
-  --hicache-ratio 0 --max-mamba-cache-size 48 \
+  --mem-fraction-static 0.93 --hicache-ratio 0 --max-mamba-cache-size 48 \
+  --enable-linear-replayssm-spec \
   --host 0.0.0.0 --port 30000
 
-# 一键命令启动（关闭前缀缓存换最大 GPU 热 KV：480K GPU 热 KV + 1.05M UVA = 1.53M）
-SGLANG_QSA_LAZY_HOST_KV=1 sglang-qwen4-4090 \
+# 一键命令启动（关闭前缀缓存换最大 GPU 热区：~816K GPU 热区 + 1.05M UVA = ~1.86M 活跃 KV）
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True SGLANG_QSA_LAZY_HOST_KV=1 sglang-qwen4-4090 \
   --model-path ./models/Qwen4-35B-A3B-FP8 \
   --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
-  --hicache-ratio 0 --disable-radix-cache --max-mamba-cache-size 10 \
+  --mem-fraction-static 0.93 --hicache-ratio 0 --disable-radix-cache --max-mamba-cache-size 10 \
+  --enable-linear-replayssm-spec \
   --host 0.0.0.0 --port 30000
 
-# 或使用启动脚本（如需 480K+1.05M 模式，追加 DISABLE_RADIX_CACHE=1 MAX_MAMBA_CACHE_SIZE=10）
+# 或使用启动脚本（如需 ~816K+1.05M 模式，追加 DISABLE_RADIX_CACHE=1 MAX_MAMBA_CACHE_SIZE=10）
 SGLANG_QSA_LAZY_HOST_KV=1 ENABLE_HICACHE=0 \
 MODEL_PATH=./models/Qwen4-35B-A3B-FP8 \
 DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-Dflash2-FP8 \

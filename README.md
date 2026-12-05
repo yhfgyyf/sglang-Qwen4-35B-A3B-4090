@@ -7,7 +7,7 @@
 
 **English** | **[中文](README_zh.md)**
 
-Extreme-performance fork of [**SGLang**](https://github.com/sgl-project/sglang) (day-0 Qwen4 commit `b69214f35`) built for serving **`Qwen4-35B-A3B-FP8`** (text + native BF16 multimodal vision, **zero online target-weight quantization**) on a **single RTX 4090 48GB (`sm_89`)** with full 256-expert GPU residency, custom SM89 CUDA kernels, **DFlash2-FP8** speculative decoding, and native **NVFP4 + QSA + Mamba Unified Radix Prefix Cache & Memory HiCache (`1.64M` L1+L2 context)**.
+Extreme-performance fork of [**SGLang**](https://github.com/sgl-project/sglang) (day-0 Qwen4 commit `b69214f35`) built for serving **`Qwen4-35B-A3B-FP8`** (text + native BF16 multimodal vision, **zero online target-weight quantization**) on a **single RTX 4090 48GB (`sm_89`)** with full 256-expert GPU residency, custom SM89 CUDA kernels, **DFlash2-FP8** speculative decoding, **ReplaySSM** (`-2.46 GB` VRAM & `27.6 ms/step` B=10), and native **NVFP4 + QSA + Mamba Unified Radix Prefix Cache & Memory HiCache (`665K` GPU / `2.66M` L1+L2 context)**.
 
 ---
 
@@ -15,13 +15,13 @@ Extreme-performance fork of [**SGLang**](https://github.com/sgl-project/sglang) 
 
 | Workload | Baseline SGLang | **This Repo (Native Weights)** | Speedup |
 |---|---:|---:|---:|
-| **Single-Conc Prefill** (20K–48K cold) | `1,950 tok/s` | **`20,140 tok/s`** (peak `20,733 tok/s`, **0% target quantization**) | **10.3×** |
-| **Prefix Cache TTFT** (48.5K prompt) | `~24.8 s` (cold) | **`47.5 ms`** L1 GPU hit / **`70.1 ms`** L2 RAM HiCache reload | **36–53× vs cold** |
-| **Single-Conc Decode (B=1)** | `33.5 tok/s` | **`203.1 tok/s`** avg (`14.0 ms/step`, up to `380–530 tok/s` high accept) | **6.1–15.8×** |
-| **10-Conc Sustained Decode (B=10)** | `~123 tok/s` | **`664–860+ tok/s`** (`39.2 ms/step` full CUDA Graph) | **5.4–7.0×+** |
-| **Prefix Cache L1+L2 Capacity** | `1.05M` (with expert swap) | **`1,644,864 tokens`** (`329K` GPU HBM NVFP4 + `1.32M` RAM HiCache + `241` Mamba states) | **Zero swap** |
+| **Single-Conc Prefill** (20K–48K cold) | `1,950 tok/s` | **`20,140 tok/s`** avg (peak **`20,733 tok/s`**, **0% target quantization**) | **10.3–10.6×** |
+| **Prefix Cache TTFT** (48.5K / 434K) | `~24.8 s` (48.5K cold) | **`47.5 ms`** L1 / **`70.1 ms`** L2 RAM (48.5K); **`212.9 ms`** L1 (434K) | **36–113× vs cold** |
+| **Single-Conc Decode (B=1)** | `33.5 tok/s` | **Up to `530.4 tok/s`** (`13.4–14.0 ms/step`, typical `203–380 tok/s`, `245.6 tok/s` @ 634K HBM) | **6.1–15.8×** |
+| **10-Conc Decode (B=10)** | `~123 tok/s` | **Up to `2,462.5 tok/s`** (`27.6 ms/step` w/ ReplaySSM, full CUDA Graph) | **Up to 20.0×** |
+| **KV Cache Capacity (Pure HBM / L1+L2)** | `1.05M` (with expert swap) | **`665,088` GPU HBM** / **`2.66M` HiCache** (or **`~1.66M–1.86M`** Lazy-Host UVA) | **Zero swap** |
 
-Key optimizations: zero `paged_experts` PCIe swapping (all 256 experts on GPU), 100% untouched checkpoint weights (no startup quantization of dense/visual/HC/`lm_head`), native **NVFP4 (`fp4_e4m3_block16` + block scales) + QSA Indexer + Mamba Unified Radix Prefix Cache & Memory HiCache**, Decode/Verify/Draft full CUDA Graphs (`98.2%–99.1%` GPU busy), 11 zero-spill SM89 CUDA extensions — including unlocked-4090 large-tile `256×128` BF16 `cuBLASLt` GEMM (`L2 94%→70%`, `TC 61%→91–95%`), SM89 port of [**QwenLM/FlashQLA**](https://github.com/QwenLM/FlashQLA) fused GDN chunked prefill (`2.60×` vs FLA Triton), zero-spill FP32-accum `moe_decode_v5` (`93.9%` DRAM), `qsa_decode_nvfp4_tc_split`, `dflash_draft_splitkv_bf16`, fused `silu_mul_quant_fp8_g128`, and `DFlashDraftKVRing`.
+Key optimizations: zero `paged_experts` PCIe swapping (all 256 experts on GPU), 100% untouched checkpoint weights (no startup quantization of dense/visual/HC/`lm_head`), **`--enable-linear-replayssm-spec`** (`-2.46 GB` VRAM, doubles GPU HBM KV `329K→665K` & speeds up B=10 decode `39.2→27.6 ms/step`), native **NVFP4 (`fp4_e4m3_block16` + block scales) + QSA Indexer + Mamba Unified Radix Prefix Cache & Memory HiCache**, Decode/Verify/Draft full CUDA Graphs (`98.2%–99.1%` GPU busy), 11 zero-spill SM89 CUDA extensions — including unlocked-4090 large-tile `256×128` BF16 `cuBLASLt` GEMM (`L2 94%→70%`, `TC 61%→91–95%`), SM89 port of [**QwenLM/FlashQLA**](https://github.com/QwenLM/FlashQLA) fused GDN chunked prefill (`2.60×` vs FLA Triton), zero-spill FP32-accum `moe_decode_v5` (`93.9%` DRAM), `qsa_decode_nvfp4_tc_split`, `dflash_draft_splitkv_bf16`, fused `silu_mul_quant_fp8_g128`, and `DFlashDraftKVRing`.
 
 ---
 
@@ -59,7 +59,7 @@ modelscope download --model yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8 --local_dir ./mode
 
 ## 3. Environment & Installation
 
-Requirements: Linux x86_64, RTX 4090 **48GB** (`sm_89`, unlocked), **60+ GB Host RAM** (for pinned PLE N-gram table + lazy host KV), Python 3.12, CUDA 12.8/13.0, PyTorch (with `sglang-kernel` and `triton`).
+Requirements: Linux x86_64, RTX 4090 **48GB** (`sm_89`, unlocked), **60+ GB Host RAM** (for pinned PLE N-gram table + Memory HiCache / Lazy-Host UVA), Python 3.12, CUDA 12.8/13.0, PyTorch (with `sglang-kernel` and `triton`).
 
 ### Option A: Install Prebuilt Wheel from Releases (Recommended)
 
@@ -92,69 +92,60 @@ sglang-qwen4-check-env
 
 ## 4. Launch Server
 
-Three KV / prefix cache launch modes are supported (all preserve `10` concurrent requests, full `bs=[1,2,4,6,8,10]` CUDA Graphs, and 0% target-weight quantization):
+Default launch parameters use `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, `--mem-fraction-static 0.93`, and `--enable-linear-replayssm-spec` (freeing `2.46 GB` VRAM, doubling GPU HBM KV `329K→665K`, accelerating B=10 decode `39.2→27.6 ms/step`, and passing 4/4 worst-case burst/634K/vision stress tests with `>=647 MiB` free VRAM). Both modes below support `10` concurrent requests, full `bs=[1,2,4,6,8,10]` CUDA Graphs, and 0% target-weight quantization:
 
-| Mode | Active GPU Context | Total Prefix Cache (KV / Mamba) | Best For |
-|---|---:|---:|---|
-| **Mode 1: Memory HiCache (Default)** | `329K` HBM | `1.64M` (`329K` GPU + `1.32M` RAM) / `241` Mamba | Multi-turn chat, coding agents, shared prefixes, lowest TTFT (`47–70 ms`) & 100% HBM decode |
-| **Mode 2: HiCache + Host-Only Mamba** | `~430K` HBM | `~2.1M` (`~430K` GPU + `~1.7M` RAM) / `~96` Mamba | Longer active context (`330K–430K`) while retaining Memory HiCache |
-| **Mode 3: Lazy-Pinned Host UVA** | `1.32M–1.53M` (GPU+UVA) | `274K` GPU + `1.05M` UVA (`1.32M`, Radix on) or `480K` + `1.05M` (`1.53M`, Radix off) | Single-request `500K–1M` context, `10×105K` unshared concurrent long prompts, `0 B` pinned at boot |
+> **Note:** `scripts/launch_server.sh` and source installs already enable these defaults. The `sglang-qwen4-4090` CLI examples below pass them explicitly so they work directly with the prebuilt `v1.0.0` `.whl` without rebuilding.
 
-### Mode 1: Native NVFP4 Radix Prefix Cache + Memory HiCache (Recommended Default)
+### Context Length & Concurrency Comparison: HiCache vs. Lazy-Host UVA
+
+| Dimension | **Mode 1: Memory HiCache (Default)** | **Mode 2: Lazy-Pinned Host UVA** |
+|---|---|---|
+| **Single-Request Active Context** | Up to **`665K`** pure GPU HBM (verified `634K` @ `245.6 tok/s`, exact needle recall) | Up to **`1M`** single request (`~610K–816K` GPU hot + `1.05M` UVA) |
+| **Total KV / Prefix Cache Capacity** | **`2.66M`** (`665K` GPU L1 + `2.00M` RAM L2) + **`193`** Mamba slots (`48` GPU + `145` RAM) | **`~1.66M`** (`~610K` GPU + `1.05M` UVA, Radix on) or **`~1.86M`** (`~816K` GPU + `1.05M` UVA, Radix off) |
+| **10-Conc (Shared Prefix)** | **Best** — 10 reqs share 1 HBM KV copy (`2,462.5 tok/s`), `47–70 ms` L1/L2 prefix TTFT | Supported with Radix on (`48` GPU Mamba slots only; no L2 RAM prefix cache) |
+| **10-Conc (Unshared / Independent)** | Up to **`~66K/req`** active concurrently (`665K` active HBM total); larger bursts auto-queue | Up to **`10×105K` (`1.05M` active tokens)** concurrently without queuing |
+| **Decode Speed & Boot Host RAM** | **Always 100% HBM speed**; pre-allocates `~16.9 GB` RAM (`--hicache-ratio 3.0`) | Hot tokens at HBM speed, cold UVA spill read over PCIe; **`0 B` pinned at boot** |
+| **Recommended For** | Multi-turn chat, coding agents, RAG/shared prefixes, peak multi-conc throughput (`<=665K` active) | Single-request `700K–1M` ultra-long docs, `10×100K` completely unshared concurrent bursts, low-RAM hosts |
+
+### Mode 1: Native NVFP4 Radix Prefix Cache + Memory HiCache (Default)
 
 ```bash
-# CLI (after pip install)
-sglang-qwen4-4090 \
+# CLI (works directly with the v1.0.0 prebuilt wheel & source installs)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True sglang-qwen4-4090 \
   --model-path ./models/Qwen4-35B-A3B-FP8 \
   --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
+  --mem-fraction-static 0.93 --hicache-ratio 3.0 \
+  --enable-linear-replayssm-spec \
   --host 0.0.0.0 --port 30000
 
-# Or via script
+# Or via script (mem=0.93, expandable_segments, ReplaySSM, hicache-ratio=3.0 are defaults)
 MODEL_PATH=./models/Qwen4-35B-A3B-FP8 \
 DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-Dflash2-FP8 \
 PORT=30000 bash scripts/launch_server.sh
 ```
 
-### Mode 2: Memory HiCache + Host-Only Mamba Checkpoint (`~430K` Active GPU KV)
+### Mode 2: Lazy-Pinned Host UVA Dual-Tier KV (`1M` Single-Request / `10×105K` Unshared)
 
-Offloads Mamba radix checkpoints to Host RAM (`SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1`), allowing `--max-mamba-cache-size 24` (`ratio=2`, still supports 10 concurrent requests) and freeing `~0.77 GiB` VRAM for larger L1 GPU KV:
-
-```bash
-# CLI
-SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1 sglang-qwen4-4090 \
-  --model-path ./models/Qwen4-35B-A3B-FP8 \
-  --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
-  --max-mamba-cache-size 24 --hicache-ratio 4.0 \
-  --host 0.0.0.0 --port 30000
-
-# Or via script
-SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1 \
-MAX_MAMBA_CACHE_SIZE=24 HICACHE_RATIO=4.0 \
-MODEL_PATH=./models/Qwen4-35B-A3B-FP8 \
-DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-Dflash2-FP8 \
-PORT=30000 bash scripts/launch_server.sh
-```
-
-### Mode 3: Lazy-Pinned Host UVA Dual-Tier KV (`1M` Single-Request / `10×105K` Concurrent)
-
-Allocates `0 B` host RAM at boot and expands on demand via zero-copy UVA (`SGLANG_QSA_LAZY_HOST_KV=1`):
+Sets `SGLANG_QSA_LAZY_HOST_KV=1` and disables HiCache (`--hicache-ratio 0`). Allocates `0 B` host RAM at boot and lazily pins UVA cold NVFP4 KV pages only when active KV exceeds GPU HBM:
 
 ```bash
-# CLI (with GPU Radix Cache: 274K GPU hot + 1.05M UVA = 1.32M total)
-SGLANG_QSA_LAZY_HOST_KV=1 sglang-qwen4-4090 \
+# CLI — with GPU Radix Prefix Cache (~610K GPU hot + 1.05M UVA = ~1.66M active KV)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True SGLANG_QSA_LAZY_HOST_KV=1 sglang-qwen4-4090 \
   --model-path ./models/Qwen4-35B-A3B-FP8 \
   --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
-  --hicache-ratio 0 --max-mamba-cache-size 48 \
+  --mem-fraction-static 0.93 --hicache-ratio 0 --max-mamba-cache-size 48 \
+  --enable-linear-replayssm-spec \
   --host 0.0.0.0 --port 30000
 
-# CLI (max GPU hot KV without Radix Cache: 480K GPU hot + 1.05M UVA = 1.53M total)
-SGLANG_QSA_LAZY_HOST_KV=1 sglang-qwen4-4090 \
+# CLI — max GPU hot KV without Radix Cache (~816K GPU hot + 1.05M UVA = ~1.86M active KV)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True SGLANG_QSA_LAZY_HOST_KV=1 sglang-qwen4-4090 \
   --model-path ./models/Qwen4-35B-A3B-FP8 \
   --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
-  --hicache-ratio 0 --disable-radix-cache --max-mamba-cache-size 10 \
+  --mem-fraction-static 0.93 --hicache-ratio 0 --disable-radix-cache --max-mamba-cache-size 10 \
+  --enable-linear-replayssm-spec \
   --host 0.0.0.0 --port 30000
 
-# Or via script (add DISABLE_RADIX_CACHE=1 MAX_MAMBA_CACHE_SIZE=10 for 480K+1.05M mode)
+# Or via script (add DISABLE_RADIX_CACHE=1 MAX_MAMBA_CACHE_SIZE=10 for ~816K+1.05M mode)
 SGLANG_QSA_LAZY_HOST_KV=1 ENABLE_HICACHE=0 \
 MODEL_PATH=./models/Qwen4-35B-A3B-FP8 \
 DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-Dflash2-FP8 \
