@@ -18,6 +18,7 @@ DEFAULT_SM89_SHARED_ENV: dict[str, str] = {
     # Shared SM89 P1-P8 + Dec 5 Nsight-guided kernels
     "SGLANG_QWEN4_SM89_QSA": "1",
     "SGLANG_QWEN4_SM89_QSA_TC_DEC": "1",
+    "SGLANG_QWEN4_SM89_QSA_PF_V2": "1",
     "SGLANG_QSA_LAZY_HOST_KV": "0",
     "SGLANG_QSA_HOST_KV_SLOTS": "1048576",
     "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING": "1",

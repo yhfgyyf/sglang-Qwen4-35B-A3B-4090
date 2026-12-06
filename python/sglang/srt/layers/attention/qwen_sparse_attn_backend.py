@@ -1853,24 +1853,53 @@ class QwenSparseAttnBackend(AttentionBackend):
                 def _i32(t):
                     return t if (t.dtype == torch.int32 and t.is_contiguous()) else t.to(torch.int32).contiguous()
 
-                output = ext.qsa_prefill_nvfp4_w4a8(
-                    q if q.is_contiguous() else q.contiguous(),
-                    k_cache,
-                    kv_scales[0],
-                    v_cache,
-                    kv_scales[1],
-                    _i32(req_to_token),
-                    ridx_i32,
-                    _i32(topk_indices),
-                    _i32(cu_seqlens_q),
-                    _i32(sequence_lens_tensor),
-                    float(layer.scaling),
-                    hkc,
-                    hks,
-                    hvc,
-                    hvs,
-                    n_gpu,
-                )
+                q_c = q if q.is_contiguous() else q.contiguous()
+                pf_v2_min_q = int(os.environ.get("SGLANG_QWEN4_SM89_QSA_PF_V2_MIN_Q", "1024"))
+                if (
+                    os.environ.get("SGLANG_QWEN4_SM89_QSA_PF_V2", "1") != "0"
+                    and q_c.shape[0] >= pf_v2_min_q
+                    and topk_indices.dim() == 2
+                    and hasattr(ext, "qsa_prefill_nvfp4_v2")
+                ):
+                    output = ext.qsa_prefill_nvfp4_v2(
+                        q_c,
+                        k_cache,
+                        kv_scales[0],
+                        v_cache,
+                        kv_scales[1],
+                        _i32(req_to_token),
+                        ridx_i32,
+                        _i32(topk_indices),
+                        _i32(cu_seqlens_q),
+                        _i32(cu_seqlens_k),
+                        _i32(sequence_lens_tensor),
+                        int(sum(sequence_lens)),
+                        float(layer.scaling),
+                        hkc,
+                        hks,
+                        hvc,
+                        hvs,
+                        n_gpu,
+                    )
+                else:
+                    output = ext.qsa_prefill_nvfp4_w4a8(
+                        q_c,
+                        k_cache,
+                        kv_scales[0],
+                        v_cache,
+                        kv_scales[1],
+                        _i32(req_to_token),
+                        ridx_i32,
+                        _i32(topk_indices),
+                        _i32(cu_seqlens_q),
+                        _i32(sequence_lens_tensor),
+                        float(layer.scaling),
+                        hkc,
+                        hks,
+                        hvc,
+                        hvs,
+                        n_gpu,
+                    )
                 return self._pad_extend_output(output, num_output_rows)
         packed_k, packed_v = pack_qsa_prefill_kv(
             k=k_cache,

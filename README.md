@@ -17,13 +17,13 @@ Extreme-performance fork of [**SGLang**](https://github.com/sgl-project/sglang) 
 |---|---:|---:|---:|---:|
 | **Target + Draft VRAM** | `37.8 GB` (paged) | `36.92 + 0.88 GB` (full GPU) | **`23.84 + 0.88 GB`** (`-13.08 GB`) | **Zero swap** |
 | **Pure-VRAM KV / Concurrency** | `1.05M` (expert swap) | `665,088` GPU (`2.66M` HiCache) / `B=10` | **`2,291,456` Pure-VRAM** / **`B=32`** (`128` Mamba) | **3.45× GPU VRAM KV / 3.2× conc** |
-| **Cold Prefill (25K–62K)** | `1,950 tok/s` | **`22,245 – 24,543 tok/s`** (`22,424` @ 61K, `21,860` B=4×6K) | **`21,971 – 23,854 tok/s`** (`22,089` @ 25K, `21,440` B=4×6K) | **11.3–12.6×** |
-| **Prefix Cache TTFT** (37K / 48.5K / 434K) | `~24.8 s` (48.5K cold) | **`47.5–63.8 ms`** L1 / **`70.1 ms`** L2; **`212.9 ms`** (434K) | **`56.7 ms`** B=1 / **`138.5 ms`** B=10 (37K, up to `2.29M` Pure-VRAM) | **36–113× vs cold** |
-| **Single-Conc Decode (`B=1`, Standard)** | `33.5 tok/s` | Math **`489.3`**, CN+Code **`373.8`**, EN **`205.8`** (`~13.5 ms/step`) | Math **`509–561`**, CN+Code **`466.6`**, EN **`249.0`** (**`10.9 ms/step`**) | **7.4–16.8×** |
-| **Single-Conc Decode (`B=1`, High-Spec 96%+)** | `33.5 tok/s` | Med **`585.3`** / Peak **`597.8 tok/s`** (`7.92/8` accept) | Med **`669.7`** / Peak **`686.6 tok/s`** (`7.92/8` accept) | **17.8–20.5×** |
-| **10-Conc Decode (`B=10`, Unshared EN/Code)** | `~123 tok/s` | **`25.3 ms/step`** (EN **`930`**, Coding **`993.1`** wall / **`1,011.9` peak**) | **`18.3–20.2 ms/step`** (EN **`1,157`**, Coding **`1,284.5`** wall / **`1,366.6` peak**) | **8.1–11.1×** |
-| **10-Conc Decode (`B=10`, High-Spec 96–97%)** | `~123 tok/s` | Pure Dec **`3,494`** / Peak **`3,630.5 tok/s`** (Wall `2,733–2,773`) | Pure Dec **`4,104`** / Peak **`4,248.7 tok/s`** (`18.33 ms/step`, Wall `3,068–3,387`) | **Up to 34.5×** |
-| **High-Conc Decode (`B=24 / B=32`, Unshared)** | OOM / swap | VRAM cap `B=10` | **`2,034–2,320 tok/s`** EN / **`2,561.4 tok/s`** Coding (**`2,995.9` peak**) | **Up to 24.4×** |
+| **Cold Prefill (31K–78.5K)** | `1,950 tok/s` | **`23,344 – 25,233 tok/s`** (`23,344` @ 78.5K, `23,855` @ 37K, `22,430` B=4×6K) | **`22,858 – 24,673 tok/s`** (`22,967` @ 31.5K, `22,858` @ 78.5K, `21,994` B=4×6K) | **11.7–12.9×** |
+| **Prefix Cache TTFT** (37K / 48.5K / 434K) | `~24.8 s` (48.5K cold) | **`47.5–63.8 ms`** L1 / **`70.1 ms`** L2; **`212.9 ms`** (434K) | **`56.7 ms`** B=1 / **`135.8 ms`** B=10 (37K, up to `2.29M` Pure-VRAM) | **36–113× vs cold** |
+| **Single-Conc Decode (`B=1`, Standard)** | `33.5 tok/s` | Math **`489.3`**, CN+Code **`409.0`**, EN **`205.8`** (`~13.5 ms/step`) | Math **`541–601.6`**, CN+Code **`466.6`**, EN **`249.0`** (**`10.9 ms/step`**) | **7.4–18.0×** |
+| **Single-Conc Decode (`B=1`, High-Spec 96%+)** | `33.5 tok/s` | Med **`590.8`** / Peak **`601.0 tok/s`** (`7.97/8` accept) | Med **`673.4`** / Peak **`690.1 tok/s`** (`7.92/8` accept) | **17.9–20.6×** |
+| **10-Conc Decode (`B=10`, Unshared EN/Code)** | `~123 tok/s` | **`25.3 ms/step`** (EN **`930.2`**, Coding **`993.1`** wall / **`1,145.2` peak**) | **`18.2–20.2 ms/step`** (EN **`1,157`**, Coding **`1,284.5`** wall / **`1,366.6` peak**) | **8.1–11.1×** |
+| **10-Conc Decode (`B=10`, High-Spec 96–97%)** | `~123 tok/s` | Pure Dec **`3,494`** / Peak **`3,713.6 tok/s`** (Wall `2,733–2,773`) | Pure Dec **`4,148`** / Peak **`4,264.4 tok/s`** (`18.20 ms/step`, Wall `3,068–3,387`) | **Up to 34.7×** |
+| **High-Conc Decode (`B=24 / B=32`, Unshared)** | OOM / swap | VRAM cap `B=10` | **`2,034–2,336 tok/s`** EN / **`2,561.4 tok/s`** Coding (**`2,995.9` peak**) | **Up to 24.4×** |
 | **High-Conc Decode (`B=24 / B=32`, High-Spec 97%)** | OOM / swap | VRAM cap `B=10` | `B=24`: Pure Dec **`6,320–6,381`** / Peak **`6,999.4 tok/s`** (`26.4 ms/step`); `B=32`: Pure Dec **`6,924–7,109`** / Peak **`7,880.1 tok/s`** (`31.3 ms/step`, Wall `5,670–6,949`) | **Up to 64.1×** |
 
 ---
@@ -111,7 +111,7 @@ Both `sglang-qwen4-4090` and `scripts/launch_server.sh` **auto-detect NVFP4 vs F
 | **Max Concurrency / Mamba Slots** | **`B=32`** / **`128`** GPU Mamba slots | `B=10` / `48` GPU + `145` RAM Mamba slots | `B=10` / `48` GPU (or `10` w/o Radix) |
 | **Pure-VRAM GPU KV Capacity** | **`2,291,456` tokens** (`12.30 GB` GDDR6X VRAM!) | `665,088` tokens (`3.56 GB` VRAM) | `~610K–816K` GPU hot + `1.05M` UVA |
 | **Total KV / Prefix Capacity** | **`2.29M` Pure-VRAM** (add `--hicache-ratio 2.0` for `~6.8M`) | **`2.66M`** (`665K` GPU L1 + `2.00M` RAM L2) | **`~1.66M–1.86M`** (`1M` single-req / `10×105K` unshared) |
-| **Prefill / Decode Speed** | **`22.0–23.9K`** prefill, **`10.9 ms`** B=1 (**`687`** high-spec), **`18.3–20.2 ms`** B=10 (**`4,249`** high-spec), B=32 **`2,996`** unshared / **`7,880`** high-spec peak | **`22.2–24.5K`** prefill, **`13.5 ms`** B=1 (**`598`** high-spec), **`25.3 ms`** B=10 (**`1,012`** code / **`3,631`** high-spec) | Hot at FP8 VRAM speed, cold UVA over PCIe; `0 B` boot RAM |
+| **Prefill / Decode Speed** | **`22.9–24.7K`** prefill, **`10.9 ms`** B=1 (**`690`** high-spec), **`18.2–20.2 ms`** B=10 (**`4,264`** high-spec), B=32 **`2,996`** unshared / **`7,880`** high-spec peak | **`23.3–25.2K`** prefill, **`13.5 ms`** B=1 (**`601`** high-spec), **`25.3 ms`** B=10 (**`1,145`** code / **`3,714`** high-spec) | Hot at FP8 VRAM speed, cold UVA over PCIe; `0 B` boot RAM |
 
 ### Mode 1: `Qwen4-35B-A3B-NVFP4` — Pure-VRAM High-Concurrency (`B=32`, `2.29M` GPU KV)
 
