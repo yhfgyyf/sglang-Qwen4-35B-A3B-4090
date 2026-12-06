@@ -13,7 +13,7 @@
 
 ## 实测性能（单卡 RTX 4090 48GB，主模型原版权重无损加载）
 
-| 测试场景 | 基线 SGLang (FP8) | **本项目 — FP8 (最新 `main`)** | **本项目 — NVFP4 (最新 `main`)** | 较基线提速 |
+| 测试场景 | 基线 SGLang (FP8) | **本项目 — FP8 (`v2.2.0`)** | **本项目 — NVFP4 (`v2.2.0`)** | 较基线提速 |
 |---|---:|---:|---:|---:|
 | **主模型 + 草稿显存** | `37.8 GB`（专家换页） | `36.92 + 0.88 GB`（全驻留 GPU） | **`23.84 + 0.88 GB`**（净省 `13.08 GB`） | **零换页** |
 | **纯显存 KV / 最大并发** | `1.05M`（伴随换页） | `643,648` GPU（`2.57M` HiCache）/ `B=10` | **`2,227,072` 纯显存** / **`B=32`**（`128` Mamba，`L=32` 环） | **3.46× 显存 KV / 3.2× 并发** |
@@ -76,10 +76,10 @@ pip install torch triton sglang-kernel transformers
 
 # 2. 安装最新版 FlashInfer (0.7.6.post1，自动拉取 nvidia-cutlass-dsl>=4.8.0 与 apache-tvm-ffi)
 #    可直接从本仓库 Release 下载，或从 PyPI 安装（pip install -U flashinfer-python==0.7.6.post1）：
-pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.1.0/flashinfer_python-0.7.6.post1-py3-none-any.whl
+pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.2.0/flashinfer_python-0.7.6.post1-py3-none-any.whl
 
-# 3. 安装 Release 推理引擎 v2.1.0 whl（Python 3.12 + CUDA 13.0，内置 17 个预编译 SM89 .so + sm89_fi_gdn，跨版本自动 JIT 编译）
-pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.1.0/sglang_qwen4_4090_cu130-2.1.0-cp312-cp312-linux_x86_64.whl
+# 3. 安装 Release 推理引擎 v2.2.0 whl（Python 3.12 + CUDA 13.0，内置 18 个预编译 SM89 .so + sm89_fi_gdn，跨版本自动 JIT 编译）
+pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.2.0/sglang_qwen4_4090_cu130-2.2.0-cp312-cp312-linux_x86_64.whl
 ```
 
 ### 方式 B：从源码安装

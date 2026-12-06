@@ -13,7 +13,7 @@ Extreme-performance fork of [**SGLang**](https://github.com/sgl-project/sglang) 
 
 ## Measured Performance (Single RTX 4090 48GB, Native Checkpoint Weights)
 
-| Workload | Baseline SGLang (FP8) | **This Repo — FP8 (Latest `main`)** | **This Repo — NVFP4 (Latest `main`)** | Speedup vs Baseline |
+| Workload | Baseline SGLang (FP8) | **This Repo — FP8 (`v2.2.0`)** | **This Repo — NVFP4 (`v2.2.0`)** | Speedup vs Baseline |
 |---|---:|---:|---:|---:|
 | **Target + Draft VRAM** | `37.8 GB` (paged) | `36.92 + 0.88 GB` (full GPU) | **`23.84 + 0.88 GB`** (`-13.08 GB`) | **Zero swap** |
 | **Pure-VRAM KV / Concurrency** | `1.05M` (expert swap) | `643,648` GPU (`2.57M` HiCache) / `B=10` | **`2,227,072` Pure-VRAM** / **`B=32`** (`128` Mamba, `L=32` ring) | **3.46× GPU VRAM KV / 3.2× conc** |
@@ -76,10 +76,10 @@ pip install torch triton sglang-kernel transformers
 
 # 2. Install latest FlashInfer (0.7.6.post1, pulls nvidia-cutlass-dsl>=4.8.0 & apache-tvm-ffi for FI-SM89-Opt)
 #    Install either from our Release mirror or directly from PyPI (`pip install -U flashinfer-python==0.7.6.post1`):
-pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.1.0/flashinfer_python-0.7.6.post1-py3-none-any.whl
+pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.2.0/flashinfer_python-0.7.6.post1-py3-none-any.whl
 
-# 3. Install prebuilt sglang-qwen4-4090 v2.1.0 wheel (Python 3.12 + CUDA 13.0; bundles all 17 SM89 .so kernels + sm89_fi_gdn + auto-JIT fallback)
-pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.1.0/sglang_qwen4_4090_cu130-2.1.0-cp312-cp312-linux_x86_64.whl
+# 3. Install prebuilt sglang-qwen4-4090 v2.2.0 wheel (Python 3.12 + CUDA 13.0; bundles all 18 SM89 .so kernels + sm89_fi_gdn + auto-JIT fallback)
+pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.2.0/sglang_qwen4_4090_cu130-2.2.0-cp312-cp312-linux_x86_64.whl
 ```
 
 ### Option B: Install from Source
