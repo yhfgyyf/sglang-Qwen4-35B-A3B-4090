@@ -130,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
         "--hicache-ratio",
         type=float,
         default=None,
-        help="Host RAM HiCache ratio vs GPU KV (default: 0.0 for NVFP4 [2.29M pure HBM], 3.0 for FP8 [2.66M L1+L2])",
+        help="Host RAM HiCache ratio vs GPU KV (default: 0.0 for NVFP4 [2.29M pure VRAM], 3.0 for FP8 [2.66M L1+L2])",
     )
     parser.add_argument(
         "--disable-radix-cache",
