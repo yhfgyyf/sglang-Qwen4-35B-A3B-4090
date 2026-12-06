@@ -1130,6 +1130,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                     or (_n == 2048 and _k == 4096)
                     or (_n == 1024 and _k == 2048)
                     or (_n == 2048 and _k == 512)
+                    or (_n == 6144 and _k == 2048)
+                    or (_n == 2048 and _k == 2048)
                 )
             else:
                 _use_lt_v2 = (

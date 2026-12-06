@@ -25,6 +25,20 @@ def radix_topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor
     Without FlashInfer, or for a tensor that is not on the GPU, this is
     ``torch.topk``.
     """
+    import os as _os
+    if (
+        _os.environ.get("SGLANG_QWEN4_SM89_FAST_LOGITS", "1") != "0"
+        and scores.is_cuda
+        and scores.dtype == torch.bfloat16
+        and scores.dim() == 2
+        and 1 <= k <= 32
+        and 0 < scores.shape[0] <= 512
+        and scores.shape[1] >= 1024
+    ):
+        from sglang.srt.layers.sm89_qwen4_p5_helpers import get_fast_logits_ext
+        _fl = get_fast_logits_ext()
+        if _fl is not None:
+            return _fl.bf16_topk(scores, k)
     if _flashinfer_top_k is not None and scores.is_cuda:
         # FlashInfer only reads dense rows.
         return _flashinfer_top_k(

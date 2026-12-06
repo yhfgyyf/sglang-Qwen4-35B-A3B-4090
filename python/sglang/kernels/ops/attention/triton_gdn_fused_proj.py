@@ -674,6 +674,7 @@ def fused_qkv_split_gdn_prefill_kernel(
     BLOCK_V: tl.constexpr,
     FUSE_GATING: tl.constexpr,
     BLOCK_GATE_HEADS: tl.constexpr,
+    HAS_TOKEN_INDICES: tl.constexpr,
 ):
     i_t = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK_SIZE).to(tl.int64)
@@ -752,7 +753,10 @@ def fused_qkv_split_gdn_prefill_kernel(
         tl.store(v + i_t * v_dim + v_offsets, values, mask=v_mask)
 
     if FUSE_GATING:
-        source_token = tl.load(token_indices + i_t).to(tl.int64)
+        if HAS_TOKEN_INDICES:
+            source_token = tl.load(token_indices + i_t).to(tl.int64)
+        else:
+            source_token = i_t
         gate_heads = tl.arange(0, BLOCK_GATE_HEADS).to(tl.int64)
         gate_mask = gate_heads < NUM_V_HEADS
         gate_a = tl.load(
@@ -828,7 +832,8 @@ def fused_qkv_gating_gdn_prefill(
     a: torch.Tensor,
     b: torch.Tensor,
     dt_bias: torch.Tensor,
-    token_indices: torch.Tensor,
+    token_indices: torch.Tensor | None = None,
+    normalize_qk: bool = True,
 ):
     """Split/normalize post-conv QKV and compute mapped gates in one Triton launch.
 
@@ -856,13 +861,14 @@ def fused_qkv_gating_gdn_prefill(
             torch.float32,
         ):
             raise ValueError("GDN preparation requires same-device floating inputs")
-    if (
-        token_indices.shape != (mixed_qkv.shape[0],)
-        or token_indices.device != mixed_qkv.device
-        or token_indices.dtype not in (torch.int32, torch.int64)
-        or not token_indices.is_contiguous()
-    ):
-        raise ValueError("GDN preparation requires contiguous device token indices")
+    if token_indices is not None:
+        if (
+            token_indices.shape != (mixed_qkv.shape[0],)
+            or token_indices.device != mixed_qkv.device
+            or token_indices.dtype not in (torch.int32, torch.int64)
+            or not token_indices.is_contiguous()
+        ):
+            raise ValueError("GDN preparation requires contiguous device token indices")
     return _prepare_gdn_prefill(
         mixed_qkv,
         num_q_heads,
@@ -871,7 +877,7 @@ def fused_qkv_gating_gdn_prefill(
         head_q,
         head_k,
         head_v,
-        normalize_qk=True,
+        normalize_qk=normalize_qk,
         gating=(A_log, a, b, dt_bias),
         token_indices=token_indices,
     )
@@ -952,6 +958,7 @@ def _prepare_gdn_prefill(
         BLOCK_V=triton.next_power_of_2(num_v_heads * head_v),
         FUSE_GATING=gating is not None,
         BLOCK_GATE_HEADS=triton.next_power_of_2(num_v_heads),
+        HAS_TOKEN_INDICES=token_indices is not None,
         num_warps=8,
         num_stages=3,
     )

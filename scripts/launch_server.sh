@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Optimized single RTX 4090 48GB launcher for Qwen4-35B-A3B (NVFP4 & FP8, auto-detected)
-# Includes: 12 zero-spill SM89 CUDA extensions + FI-SM89-Opt FlashInfer SM89 GDN + DFlash2-FP8 + ReplaySSM
+# Includes: 18 zero-spill SM89 CUDA extensions + FI-SM89-Opt FlashInfer SM89 GDN + DFlash2-FP8 + ReplaySSM v8 + Lazy Fold
 set -euo pipefail
 
 MODEL_PATH="${MODEL_PATH:-/path/to/Qwen4-35B-A3B-NVFP4}"
@@ -40,6 +40,7 @@ if [[ "${IS_NVFP4}" == "1" ]]; then
   export SGLANG_QWEN4_SM89_MOE_8TOK="${SGLANG_QWEN4_SM89_MOE_8TOK:-0}"
   export SGLANG_QWEN4_SM89_NVFP4_MOE="${SGLANG_QWEN4_SM89_NVFP4_MOE:-1}"
   export SGLANG_QWEN4_SM89_NVFP4_MOE_SPLIT="${SGLANG_QWEN4_SM89_NVFP4_MOE_SPLIT:-4}"
+  export SGLANG_QWEN4_SM89_NVFP4_MOE_SLAB_RED="${SGLANG_QWEN4_SM89_NVFP4_MOE_SLAB_RED:-1}"
   export SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT="${SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT:-0}"
 else
   SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen4-35B-A3B-FP8}"
@@ -88,8 +89,12 @@ export SGLANG_QWEN4_SM89_BF16_LT_V2="${SGLANG_QWEN4_SM89_BF16_LT_V2:-1}"
 export SGLANG_QWEN4_SM89_HC_DEC_V6="${SGLANG_QWEN4_SM89_HC_DEC_V6:-1}"
 export SGLANG_QWEN4_SM89_HC_MIN_M="${SGLANG_QWEN4_SM89_HC_MIN_M:-17}"
 export SGLANG_QWEN4_SM89_GATEUP_64="${SGLANG_QWEN4_SM89_GATEUP_64:-1}"
+export SGLANG_QWEN4_SM89_FAST_LOGITS="${SGLANG_QWEN4_SM89_FAST_LOGITS:-1}"
+export SGLANG_QWEN4_SM89_GDN_FUSED_NORM_SPLIT="${SGLANG_QWEN4_SM89_GDN_FUSED_NORM_SPLIT:-1}"
+export SGLANG_QWEN4_SM89_LT_LM_HEAD="${SGLANG_QWEN4_SM89_LT_LM_HEAD:-1}"
 export SGLANG_QWEN4_SM89_REPLAYSSM="${SGLANG_QWEN4_SM89_REPLAYSSM:-1}"
-export SGLANG_QWEN4_SM89_REPLAYSSM_MAX_B="${SGLANG_QWEN4_SM89_REPLAYSSM_MAX_B:-16}"
+export SGLANG_QWEN4_SM89_REPLAYSSM_MAX_B="${SGLANG_QWEN4_SM89_REPLAYSSM_MAX_B:-32}"
+export SGLANG_QWEN4_REPLAYSSM_LAZY_FOLD_BF16="${SGLANG_QWEN4_REPLAYSSM_LAZY_FOLD_BF16:-1}"
 
 # Safe DFlash2 CUDA Graph flags
 export SGLANG_OPT_DFLASH_AUX_GRAPH=0
@@ -133,6 +138,7 @@ exec python3 -m sglang.launch_server \
   --mem-fraction-static "${MEM_FRAC}" \
   --chunked-prefill-size "${CHUNK_SIZE}" \
   --enable-linear-replayssm-spec \
+  --linear-replayssm-cache-len "${REPLAYSSM_CACHE_LEN:-32}" \
   "${CACHE_ARGS[@]}" \
   --cuda-graph-backend-prefill disabled \
   --cuda-graph-backend-decode full \

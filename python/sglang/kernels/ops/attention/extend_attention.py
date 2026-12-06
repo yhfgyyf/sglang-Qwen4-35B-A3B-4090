@@ -1069,7 +1069,7 @@ def extend_attention_fwd(
     # SM89-P6-DFLASH-SPLITKV: BF16 Tensor Core Split-KV GQA-8 attention (9.4x faster at B=1, 7.4x at B=10!)
     if (
         os.environ.get("SGLANG_QWEN4_SM89_DFLASH_ATTN", "0") == "1"
-        and 1 <= batch_size <= 16
+        and 1 <= batch_size <= int(os.environ.get("SGLANG_QWEN4_SM89_DFLASH_ATTN_MAX_B", "32"))
         and Lq == Lk == Lv == 128
         and k_extend.shape[1] == 2
         and head_num == 16

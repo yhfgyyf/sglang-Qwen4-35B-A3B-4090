@@ -1710,6 +1710,20 @@ class HybridLinearAttnBackend(AttentionBackend):
                 commit_gdn_replayssm_after_verify,
             )
 
+            import os as _os
+            _lazy_ok = (
+                _os.environ.get("SGLANG_QWEN4_REPLAYSSM_LAZY_FOLD_BF16", "1") == "1"
+                and get_exec().mamba.enable_mamba_extra_buffer
+            )
+            _spec_len = int(get_spec().speculative_num_draft_tokens or 0)
+            _cache_len = int(mamba_caches.replayssm_d.shape[-2])
+            _use_lazy = _lazy_ok and (_spec_len > 0) and (_cache_len > _spec_len)
+            if _use_lazy and not getattr(self, "_sm89_p4a_lazy_logged", False):
+                self._sm89_p4a_lazy_logged = True
+                print(
+                    f"[SM89-P4a] ReplaySSM lazy circular fold active! L={_cache_len} S={_spec_len} margin=1*S extra_buffer=True",
+                    flush=True,
+                )
             commit_gdn_replayssm_after_verify(
                 spec_state=mamba_caches,
                 write_pos=mamba_pool.replayssm_spec_write_pos,
@@ -1719,7 +1733,8 @@ class HybridLinearAttnBackend(AttentionBackend):
                 replay_indices=state_slots.ring[:request_number],
                 accept_lens=last_correct_step_indices + 1,
                 last_correct_step_indices=last_correct_step_indices,
-                fold_every_commit=True,
+                fold_every_commit=not _use_lazy,
+                max_spec_len=_spec_len if _use_lazy else None,
                 mamba_track_indices=mamba_track_indices,
                 mamba_steps_to_track=mamba_steps_to_track,
                 src_indices_raw=src_indices_raw,

@@ -396,36 +396,43 @@ hc_mix_persistent_256cta_v6_k(
     const __nv_bfloat16* __restrict__ X,
     const __nv_bfloat16* __restrict__ W_down,
     const __nv_bfloat16* __restrict__ W_up,
-    float* __restrict__ H_f32,     // [16, 256] pre-zeroed L2-hot!
-    int* __restrict__ barriers,    // [2] pre-zeroed: barriers[0]=bar1, barriers[1]=bar2
+    float* __restrict__ H_buf,     // [2][16 * 256] pre-zeroed L2-hot ping-pong!
+    int* __restrict__ state,       // [3]: state[0]=bar0, state[1]=bar1, state[2]=gen
     __nv_bfloat16* __restrict__ Out,
     int M
 ) {
     constexpr int K = 8192, R = 256, HS = 2048, BK = 128, STAGES = 3, K_SLICE = 512;
     constexpr int MT = MAX_M16 ? 16 : 8;
+    constexpr int MPAD = MT + 1;   // 9 or 17 -> gcd(MPAD, 32) == 1 -> 0% SMEM bank conflicts!
     constexpr int NT = MAX_M16 ? 2 : 1;
 
-    const int pid = blockIdx.x; // 0..255 (256 CTAs = 2 CTAs/SM on RTX 4090!)
+    const int pid = blockIdx.x;
     const int tid = threadIdx.x, warp_id = tid >> 5, lane = tid & 31;
     const int gid = lane >> 2, tid_g = lane & 3;
     const int a_r = lane & 15, a_c8 = lane >> 4;
     const int b_r = lane & 7,  b_c8 = (lane >> 3) & 1;
 
-    // Union SMEM for Phase 1 (Down) and Phase 2 (Up+Fuse): max = 28 KB -> fits 3 CTAs/SM (>= 2 guaranteed!)
+    // Single-barrier ping-pong generation counter (100% CUDA Graph replay-safe, eliminates bar2!)
+    const int gen = *reinterpret_cast<const volatile int*>(&state[2]);
+    const int slot = gen & 1;
+    const int next_slot = slot ^ 1;
+    float* H_cur  = H_buf + slot * (16 * R);
+    float* H_next = H_buf + next_slot * (16 * R);
+
     __shared__ union {
         struct {
-            __align__(128) __nv_bfloat16 sW[STAGES][16 * BK]; // 12 KB
-            __align__(128) __nv_bfloat16 sX[STAGES][MT * BK]; // 6 KB (M<=8) or 12 KB (M<=16)
-            __align__(128) float sRed[4][16][MT];             // 2 KB or 4 KB -> 20 KB / 28 KB
+            __align__(128) __nv_bfloat16 sW[STAGES][16 * BK];
+            __align__(128) __nv_bfloat16 sX[STAGES][MT * BK];
+            __align__(128) float sRed[4][16][MPAD];
         } p1;
         struct {
-            __align__(128) __nv_bfloat16 sW[4][32 * 64];      // 16 KB
-            __align__(128) __nv_bfloat16 sH[4][MT * 64];      // 4 KB or 8 KB -> 20 KB / 24 KB
+            __align__(128) __nv_bfloat16 sW[4][32 * 64];
+            __align__(128) __nv_bfloat16 sH[4][MT * 64];
         } p2;
-        __align__(128) float sRed2[4][32][MT];                // 4 KB or 8 KB
+        __align__(128) float sRed2[4][32][MPAD];
     } smem;
 
-    // ==================== PHASE 1: DOWN (pid -> n0=(pid&15)*16, sk=pid>>4) ====================
+    // ==================== PHASE 1: DOWN ====================
     {
         const int n0 = (pid & 15) * 16;
         const int k_start = (pid >> 4) * K_SLICE;
@@ -453,8 +460,13 @@ hc_mix_persistent_256cta_v6_k(
         for (int n = 0; n < NT; ++n) d[n][0] = d[n][1] = d[n][2] = d[n][3] = 0.f;
 
         load_st(0, 0);
-        // Reset bar2=0 right here while W_down stage 0 is in flight (safe: all 256 CTAs entered Phase 1)!
-        if (pid == 0 && tid == 0) barriers[1] = 0;
+        // Overlapped behind W_down stage 0: clear NEXT call buffer & barrier!
+        if (pid < 16) {
+            H_next[static_cast<int64_t>(pid) * R + tid]       = 0.0f;
+            H_next[static_cast<int64_t>(pid) * R + tid + 128] = 0.0f;
+        }
+        if (pid == 0 && tid == 0) state[next_slot] = 0;
+
         load_st(1, 1);
         asm volatile("cp.async.wait_group 1;\n");
         __syncthreads();
@@ -502,17 +514,16 @@ hc_mix_persistent_256cta_v6_k(
             int om = idx >> 4, r = idx & 15;
             float s = smem.p1.sRed[0][r][om] + smem.p1.sRed[1][r][om]
                     + smem.p1.sRed[2][r][om] + smem.p1.sRed[3][r][om];
-            red_add_f32(H_f32 + static_cast<int64_t>(om) * R + n0 + r, s);
+            red_add_f32(H_cur + static_cast<int64_t>(om) * R + n0 + r, s);
         }
     }
 
-    // ==================== GRID BARRIER 1: All 256 CTAs finished Down ====================
-    grid_barrier_256(&barriers[0]);
+    // ==================== SINGLE GRID BARRIER! ====================
+    grid_barrier_256(&state[slot]);
+    if (pid == 0 && tid == 0) state[2] = gen + 1;
 
-    // ==================== PHASE 2: UP+FUSE (ZERO K-LOOP!) ====================
+    // ==================== PHASE 2: UP+FUSE (NO BAR2!) ====================
     const int j0 = pid * 8;
-
-    // 1. Immediately issue ALL 16 KB of W_up[32, 256] into flight from HBM!
     const int wr_base = tid >> 3, wc8 = tid & 7;
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
@@ -525,30 +536,23 @@ hc_mix_persistent_256cta_v6_k(
     }
     cp_async_commit();
 
-    // 2. OVERLAPPED while W_up streams from HBM (~400 cycles!):
-    //    Read H_f32[M, 256] from L2 + apply fast_silu(0.25*h) -> smem.p2.sH!
-    for (int idx = tid; idx < MT * R; idx += 128) {
-        int rm = idx >> 8, rk = idx & 255;
-        int kc = rk >> 6, rk64 = rk & 63;
-        int c8 = rk64 >> 3, sub = rk64 & 7;
-        __nv_bfloat16 hv = __float2bfloat16(0.f);
+    // Vectorized float4 load of H_cur -> 4x fast_silu -> uint2 store to sH!
+    for (int idx4 = tid; idx4 < (MT * R) / 4; idx4 += 128) {
+        int rm = idx4 >> 6;
+        int rk4 = (idx4 & 63) * 4;
+        int kc = rk4 >> 6, rk64 = rk4 & 63;
+        int c8 = rk64 >> 3, sub4 = rk64 & 7;
+        uint2 out2 = {0u, 0u};
         if (rm < M) {
-            float v = __ldg(H_f32 + static_cast<int64_t>(rm) * R + rk);
-            hv = __float2bfloat16_rn(fast_silu(0.25f * v));
+            float4 fv = __ldg(reinterpret_cast<const float4*>(H_cur + static_cast<int64_t>(rm) * R + rk4));
+            __nv_bfloat162 b0 = __floats2bfloat162_rn(fast_silu(0.25f * fv.x), fast_silu(0.25f * fv.y));
+            __nv_bfloat162 b1 = __floats2bfloat162_rn(fast_silu(0.25f * fv.z), fast_silu(0.25f * fv.w));
+            __nv_bfloat162 pair[2] = {b0, b1};
+            out2 = *reinterpret_cast<const uint2*>(pair);
         }
-        smem.p2.sH[kc][swz64_bf16(rm, c8) + sub] = hv;
+        *reinterpret_cast<uint2*>(&smem.p2.sH[kc][swz64_bf16(rm, c8) + sub4]) = out2;
     }
 
-    // 3. STILL OVERLAPPED behind W_up HBM latency:
-    //    bar2 guarantees ALL 256 CTAs read H_f32 into SMEM -> zero H_f32 & reset bar1=0 for NEXT call!
-    grid_barrier_256(&barriers[1]);
-    if (pid < M) {
-        H_f32[static_cast<int64_t>(pid) * R + tid]       = 0.0f;
-        H_f32[static_cast<int64_t>(pid) * R + tid + 128] = 0.0f;
-    }
-    if (pid == 0 && tid == 0) barriers[0] = 0;
-
-    // 4. Wait for W_up (likely ALREADY arrived during steps 2-3!)
     asm volatile("cp.async.wait_group 0;\n");
     __syncthreads();
 
@@ -622,8 +626,8 @@ struct HcV6Scratch {
     void ensure(int dev) {
         if (dev_id == dev) return;
         dev_id = dev;
-        cudaMalloc(&h_f32, 16 * 256 * sizeof(float));
-        cudaMemset(h_f32, 0, 16 * 256 * sizeof(float));
+        cudaMalloc(&h_f32, 2 * 16 * 256 * sizeof(float));
+        cudaMemset(h_f32, 0, 2 * 16 * 256 * sizeof(float));
         cudaMalloc(&barriers, 4 * sizeof(int));
         cudaMemset(barriers, 0, 4 * sizeof(int));
     }

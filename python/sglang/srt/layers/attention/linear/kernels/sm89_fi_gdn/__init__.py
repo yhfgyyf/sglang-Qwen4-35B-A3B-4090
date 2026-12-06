@@ -260,6 +260,7 @@ def prewarm_sm89_fi_gdn(
         for T_w, lens, use_l2, force_t in [
             (64, (64,), True, False),
             (64, (32, 32), True, False),
+            (64, (32, 32), False, False),
         ]:
             q = torch.zeros((1, T_w, hk, 128), dtype=torch.bfloat16, device=device)
             k = torch.zeros((1, T_w, hk, 128), dtype=torch.bfloat16, device=device)

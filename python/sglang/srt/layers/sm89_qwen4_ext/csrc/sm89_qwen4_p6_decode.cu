@@ -529,7 +529,7 @@ sm89_dflash_splitkv_stage2_kernel(
     const int g    = qh & 7;
     const int r    = tok * 8 + g; // 0..63
 
-    __shared__ float lse[32];
+    __shared__ float lse[64];
     if (d < num_splits) {
         int slot = (b * num_splits + d) * 2 + kv_h;
         lse[d] = __ldg(PartLSE + static_cast<int64_t>(slot) * 64 + r);
@@ -573,10 +573,25 @@ void dflash_draft_splitkv_bf16(
 ) {
     int bs = qo_indptr.size(0) - 1;
     if (bs <= 0) return;
-    int num_splits = (bs == 1) ? 32 : ((bs == 2) ? 16 : ((bs <= 4) ? 8 : 4));
+    // Fill all 128 SMs x 3 CTAs/SM (384 CTAs/wave) across B=1..32 while keeping stage2 cheap
+    int num_splits;
+    if (bs == 1)       num_splits = 64;   // 128 CTAs (1.00 SM-wave)
+    else if (bs == 2)  num_splits = 32;   // 128 CTAs
+    else if (bs <= 4)  num_splits = 16;   // 128 CTAs
+    else if (bs <= 8)  num_splits = 12;   // 144-192 CTAs
+    else if (bs <= 12) num_splits = 12;   // 240 CTAs @ B=10 (vs old 80!)
+    else if (bs <= 16) num_splits = 12;   // 384 CTAs @ B=16 (1.00 full 3-CTA/SM wave!)
+    else if (bs <= 24) num_splits = 8;    // 384 CTAs @ B=24 (1.00 full 3-CTA/SM wave!)
+    else               num_splits = 6;    // 384 CTAs @ B=32 (1.00 full 3-CTA/SM wave!)
+    static int env_sp = []() {
+        const char* e = std::getenv("SGLANG_QWEN4_SM89_DFLASH_SPLITS_OVERRIDE");
+        return (e && e[0]) ? std::atoi(e) : 0;
+    }();
+    if (env_sp > 0 && env_sp <= 64) num_splits = env_sp;
     while (num_splits > 1 && bs * num_splits > DFlashSplitKVScratch::MAX_TOTAL_SPLITS) {
-        num_splits >>= 1;
+        num_splits = (num_splits > 8) ? (num_splits - 2) : (num_splits - 1);
     }
+    if (num_splits > 64) num_splits = 64;
     g_df_scratch.ensure(q_extend.get_device());
     auto stream = at::cuda::getCurrentCUDAStream();
 
@@ -1374,7 +1389,7 @@ sm89_bf16_decode_tc_kernel(
     }
 
     float* s_red = reinterpret_cast<float*>(&s_w[0][0][0]);
-    auto red_at = [&](int w, int r, int m) -> float& { return s_red[(w * 16 + r) * 8 + m]; };
+    auto red_at = [&](int w, int r, int m) -> float& { return s_red[(w * 16 + r) * 9 + m]; };
     red_at(warp_id, gid,     tid_g * 2)     = d0;
     red_at(warp_id, gid,     tid_g * 2 + 1) = d1;
     red_at(warp_id, gid + 8, tid_g * 2)     = d2;
@@ -1504,6 +1519,155 @@ sm89_bf16_decode_tc_gate_up_silu_kernel(
     }
 }
 
+struct DecodeTCSplitKScratch {
+    static constexpr int MAX_N_TILES = 32;  // up to N=512
+    static constexpr int MAX_SK      = 8;
+    int dev_id = -1;
+    float* part = nullptr;
+    int* counters = nullptr;
+    void ensure(int dev) {
+        if (dev_id == dev && part != nullptr) return;
+        dev_id = dev;
+        cudaMalloc(&part, static_cast<size_t>(MAX_N_TILES) * MAX_SK * 128 * sizeof(float));
+        cudaMalloc(&counters, static_cast<size_t>(MAX_N_TILES) * sizeof(int));
+        cudaMemset(counters, 0, static_cast<size_t>(MAX_N_TILES) * sizeof(int));
+    }
+};
+static DecodeTCSplitKScratch g_dec_tc_sk;
+
+__global__ void __launch_bounds__(128, 4)
+sm89_bf16_decode_tc_splitk_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ W,
+    const __nv_bfloat16* __restrict__ bias,
+    __nv_bfloat16* __restrict__ Out,
+    float* __restrict__ Part,
+    int* __restrict__ Counters,
+    int M, int N, int K, int SK
+) {
+    constexpr int STAGES = 4;
+    __shared__ __align__(128) __nv_bfloat16 s_w[STAGES][16][128];
+    __shared__ __align__(128) __nv_bfloat16 s_x[STAGES][8][128];
+    __shared__ int s_is_last;
+
+    const int bn = blockIdx.x;
+    const int sk = blockIdx.y;
+    const int n0 = bn * 16;
+    if (n0 >= N) return;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tid_g = lane & 3;
+    const int a_ld_row = lane & 15;
+    const int a_ld_half = lane >> 4;
+    const int b_ld_row = lane & 7;
+    const int b_ld_half = (lane >> 3) & 1;
+
+    const int total_tiles = K >> 7;
+    const int t_start = (total_tiles * sk) / SK;
+    const int t_end   = (total_tiles * (sk + 1)) / SK;
+    const int num_tiles = t_end - t_start;
+
+    const int w_r0 = tid >> 4, w_r1 = w_r0 + 8, w_c = tid & 15;
+    const int w_swz0 = swizzle128_bf16(w_r0, w_c), w_swz1 = swizzle128_bf16(w_r1, w_c);
+    const __nv_bfloat16* w_p0 = W + static_cast<int64_t>(n0 + w_r0) * K + w_c * 8;
+    const __nv_bfloat16* w_p1 = W + static_cast<int64_t>(n0 + w_r1) * K + w_c * 8;
+    const bool w_ok0 = (n0 + w_r0 < N), w_ok1 = (n0 + w_r1 < N);
+
+    const int x_r = tid >> 4, x_c = tid & 15;
+    const int x_swz = swizzle128_bf16(x_r, x_c);
+    const bool x_ok = (x_r < M);
+    const __nv_bfloat16* x_p = X + static_cast<int64_t>(x_ok ? x_r : 0) * K + x_c * 8;
+
+    auto issue_tile = [&](int stg, int kt) {
+        int k0 = kt * 128;
+        cp_async16_cg(&s_w[stg][w_r0][w_swz0], w_p0 + k0, w_ok0);
+        cp_async16_cg(&s_w[stg][w_r1][w_swz1], w_p1 + k0, w_ok1);
+        cp_async16_ca(&s_x[stg][x_r][x_swz],   x_p + k0,  x_ok);
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    const int prefetched = min(STAGES - 1, num_tiles);
+    for (int i = 0; i < prefetched; ++i) issue_tile(i, t_start + i);
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    const int a_swz_k0 = swizzle128_bf16(a_ld_row, warp_id * 4 + 0 + a_ld_half);
+    const int a_swz_k1 = swizzle128_bf16(a_ld_row, warp_id * 4 + 2 + a_ld_half);
+    const int b_swz_k0 = swizzle128_bf16(b_ld_row, warp_id * 4 + 0 + b_ld_half);
+    const int b_swz_k1 = swizzle128_bf16(b_ld_row, warp_id * 4 + 2 + b_ld_half);
+
+    for (int i = 0; i < num_tiles; ++i) {
+        int cur = i & 3;
+        int next_load = i + (STAGES - 1);
+        if (next_load < num_tiles) {
+            issue_tile(next_load & 3, t_start + next_load);
+            asm volatile("cp.async.wait_group 3;\n");
+        } else {
+            int rem = num_tiles - 1 - i;
+            if (rem == 2)      asm volatile("cp.async.wait_group 2;\n");
+            else if (rem == 1) asm volatile("cp.async.wait_group 1;\n");
+            else               asm volatile("cp.async.wait_group 0;\n");
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            int aswz = (kk == 0) ? a_swz_k0 : a_swz_k1;
+            int bswz = (kk == 0) ? b_swz_k0 : b_swz_k1;
+            uint32_t a0, a1, a2, a3, b0, b1;
+            uint32_t aaddr = smem_u32(&s_w[cur][a_ld_row][aswz]);
+            uint32_t baddr = smem_u32(&s_x[cur][b_ld_row][bswz]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(aaddr));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                         : "=r"(b0), "=r"(b1) : "r"(baddr));
+            mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+        }
+        __syncthreads();
+    }
+
+    float* s_red = reinterpret_cast<float*>(&s_w[0][0][0]);
+    auto red_at = [&](int w, int r, int m) -> float& { return s_red[(w * 16 + r) * 9 + m]; };
+    red_at(warp_id, gid,     tid_g * 2)     = d0;
+    red_at(warp_id, gid,     tid_g * 2 + 1) = d1;
+    red_at(warp_id, gid + 8, tid_g * 2)     = d2;
+    red_at(warp_id, gid + 8, tid_g * 2 + 1) = d3;
+    __syncthreads();
+
+    const int out_r = tid & 15;
+    const int out_m = tid >> 4;
+    float my_val = red_at(0, out_r, out_m) + red_at(1, out_r, out_m)
+                 + red_at(2, out_r, out_m) + red_at(3, out_r, out_m);
+    Part[(static_cast<int64_t>(bn) * SK + sk) * 128 + tid] = my_val;
+    __threadfence();
+    __syncthreads();
+
+    if (tid == 0) {
+        int prev = atomicAdd(&Counters[bn], 1);
+        s_is_last = (prev == SK - 1) ? 1 : 0;
+        if (s_is_last) Counters[bn] = 0;
+    }
+    __syncthreads();
+
+    if (s_is_last) {
+        const int gn = n0 + out_r;
+        if (out_m < M && gn < N) {
+            float sum = 0.0f;
+            const float* pbase = Part + static_cast<int64_t>(bn) * SK * 128 + tid;
+            for (int s = 0; s < SK; ++s) sum += pbase[s * 128];
+            if (bias != nullptr) sum += __bfloat162float(__ldg(bias + gn));
+            Out[static_cast<int64_t>(out_m) * N + gn] = __float2bfloat16_rn(sum);
+        }
+    }
+}
+
+void init_decode_tc_scratch() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    g_dec_tc_sk.ensure(dev);
+}
+
 torch::Tensor bf16_decode_tc(
     torch::Tensor x, torch::Tensor w, c10::optional<torch::Tensor> bias
 ) {
@@ -1514,7 +1678,20 @@ torch::Tensor bf16_decode_tc(
     if (M == 0 || N == 0) return out;
     auto stream = at::cuda::getCurrentCUDAStream();
     const __nv_bfloat16* b_ptr = bias.has_value() ? reinterpret_cast<const __nv_bfloat16*>(bias.value().data_ptr()) : nullptr;
-    sm89_bf16_decode_tc_kernel<<<(N + 15) / 16, 128, 0, stream>>>(
+    const int num_n = (N + 15) / 16;
+    if (num_n <= 16 && K >= 2048 && (K & 127) == 0 && g_dec_tc_sk.part != nullptr && g_dec_tc_sk.dev_id == x.get_device()) {
+        const int sk = (K >= 4096) ? 8 : 4;
+        sm89_bf16_decode_tc_splitk_kernel<<<dim3(num_n, sk), 128, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(w.data_ptr()),
+            b_ptr,
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+            g_dec_tc_sk.part, g_dec_tc_sk.counters,
+            M, N, K, sk
+        );
+        return out;
+    }
+    sm89_bf16_decode_tc_kernel<<<num_n, 128, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
         reinterpret_cast<const __nv_bfloat16*>(w.data_ptr()),
         b_ptr,
@@ -1544,6 +1721,7 @@ torch::Tensor bf16_decode_tc_gate_up_silu(torch::Tensor x, torch::Tensor w) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("bf16_gemv_small_mn", &sm89_p6_dec::bf16_gemv_small_mn);
+    m.def("init_decode_tc_scratch", &sm89_p6_dec::init_decode_tc_scratch);
     m.def("bf16_decode_tc", &sm89_p6_dec::bf16_decode_tc);
     m.def("bf16_decode_tc_gate_up_silu", &sm89_p6_dec::bf16_decode_tc_gate_up_silu);
     m.def("dflash_draft_splitkv_bf16", &sm89_p6_dec::dflash_draft_splitkv_bf16);

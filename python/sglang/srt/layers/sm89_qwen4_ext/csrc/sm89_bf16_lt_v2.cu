@@ -123,16 +123,42 @@ static const CachedPlan& get_plan(int64_t M, int64_t N, int64_t K) {
             else if (N == 6144 && K == 2048)  cands.push_back({ 6, 18, 16, 1, 1, R_NONE}); // 29.77us (1.11x!)
             else if (N == 4096 && K == 2048)  cands.push_back({21, 15, 12, 1, 0, R_NONE}); // 20.30us (1.02x)
             else if (N == 2048 && K == 2048)  cands.push_back({21, 15, 25, 1, 0, R_NONE}); // 11.76us (1.16x!)
-            else if (N >= 100000 && K == 2048)cands.push_back({ 6, 15, 17, 1, 1, R_NONE}); // lm_head 1127.7us (938 GB/s!)
+            else if (N == 256 && K == 2048)   cands.push_back({21, 15, 12, 8, 0, R_COMP}); // router 5.33us (1.08x)
+            else if (N == 640 && K == 2048)   cands.push_back({21, 15, 12, 4, 0, R_COMP}); // idx 7.37us (1.05x)
+            else if (N == 256 && K == 8192)   cands.push_back({21, 15, 18, 8, 0, R_COMP}); // hc_dn 9.15us (1.02x)
+            else if (N >= 100000 && K == 2048)cands.push_back({ 6, 15, 17, 1, 1, R_NONE}); // lm_head 1118/1128us (940 GB/s!)
         }
     }
-    // 2. Medium batch M in 129..512 (e.g. B=32 M=256)
+    // 2a. B=24 bucket M in 129..208 (e.g. M=168 draft, M=192 target)
+    else if (M <= 208) {
+        if (N == 12288 && K == 2048)          cands.push_back({21, 24,  9, 1, 0, R_NONE}); // 63.8us
+        else if (N == 9216 && K == 2048)      cands.push_back({21, 21, 10, 1, 0, R_NONE}); // 46.9us (1.31x vs t=23!)
+        else if (N == 2048 && K == 4096)      cands.push_back({ 6, 18, 16, 2, 0, R_INPL}); // 23.6us (1.16x, 0 splitKred!)
+        else if (N == 1024 && K == 2048)      cands.push_back({21, 15, 18, 1, 0, R_NONE}); // 9.63us
+        else if (N == 2048 && K == 512)       cands.push_back({21, 15, 12, 1, 0, R_NONE}); // 5.47us
+        else if (N == 6144 && K == 2048)      cands.push_back({ 6, 20, 15, 1, 0, R_NONE});
+        else if (N == 2048 && K == 2048)      cands.push_back({ 6, 18, 12, 1, 1, R_NONE});
+        else if (N == 256 && K == 8192)       cands.push_back({ 6, 18, 12, 8, 0, R_COMP});
+        else if (N == 640 && K == 2048)       cands.push_back({ 6, 17, 15, 4, 0, R_COMP});
+        else if (N == 256 && K == 2048)       cands.push_back({21, 15, 12, 4, 0, R_COMP});
+        else if (N >= 100000 && K == 2048)    cands.push_back({ 6, 18, 16, 1, 1, R_NONE}); // lm_head 1172/1183us (941 GB/s!)
+    }
+    // 2b. B=32 bucket M in 209..512 (e.g. M=224 draft, M=256 target)
     else if (M <= 512) {
-        if (N == 12288 && K == 2048)          cands.push_back({21, 24,  9, 1, 0, R_NONE}); // 1.25x
-        else if (N == 9216 && K == 2048)      cands.push_back({21, 23,  9, 1, 0, R_NONE}); // 1.32x
-        else if (N == 2048 && K == 4096)      cands.push_back({21, 20, 10, 4, 0, R_COMP}); // 1.18x
-        else if (N == 1024 && K == 2048)      cands.push_back({21, 15, 18, 1, 0, R_NONE}); // 1.10x
-        else if (N == 2048 && K == 512)       cands.push_back({21, 15, 12, 1, 0, R_NONE});
+        if (N == 12288 && K == 2048)          cands.push_back({21, 24,  9, 1, 0, R_NONE}); // 63.5us (1.28x)
+        else if (N == 9216 && K == 2048)      cands.push_back({21, 23,  9, 1, 0, R_NONE}); // 59.3us (1.34x)
+        else if (N == 2048 && K == 4096)      cands.push_back({21, 20, 10, 4, 0, R_COMP}); // 27.0us (1.27x)
+        else if (N == 1024 && K == 2048)      cands.push_back({21, 15, 18, 1, 0, R_NONE}); // 10.0us (1.12x)
+        else if (N == 2048 && K == 512)       cands.push_back({21, 15, 12, 1, 0, R_NONE}); // 6.24us
+        else if (N == 6144 && K == 2048)      cands.push_back({ 6, 20, 15, 1, 0, R_NONE}); // 33.5us (1.51x!)
+        else if (N == 2048 && K == 2048)      cands.push_back({ 6, 18, 12, 1, 1, R_NONE}); // 15.8us (1.12x!)
+        else if (N == 256 && K == 8192)       cands.push_back({ 6, 18, 12, 8, 0, R_COMP}); // 11.6us (1.04x)
+        else if (N == 640 && K == 2048)       cands.push_back({ 6, 17, 15, 4, 0, R_COMP}); // 9.45us
+        else if (N == 256 && K == 2048)       cands.push_back({21, 15, 12, 4, 0, R_COMP}); // 6.23us (1.04x)
+        else if (N >= 100000 && K == 2048) {
+            cands.push_back({21, 20, 12, 1, 0, R_NONE}); // lm_head 1248/1264us (1.25x-1.26x, -650us/step!)
+            cands.push_back({ 6, 20, 15, 1, 1, R_NONE});
+        }
     }
     // 3. Large Prefill M > 512 (4K / 8K chunks -> 91-95% TC!)
     else {
@@ -203,8 +229,39 @@ torch::Tensor bf16_lt_linear_v2(torch::Tensor A, torch::Tensor B) {
     return C;
 }
 
+torch::Tensor bf16_lt_linear_v2_out(torch::Tensor A, torch::Tensor B, torch::Tensor Out) {
+    ensure_init();
+    TORCH_CHECK(A.is_cuda() && B.is_cuda() && Out.is_cuda() &&
+                A.dtype() == torch::kBFloat16 && B.dtype() == torch::kBFloat16 && Out.dtype() == torch::kBFloat16);
+    auto Ac = A.is_contiguous() ? A : A.contiguous();
+    auto Bc = B.is_contiguous() ? B : B.contiguous();
+    int64_t M = Ac.size(0), K = Ac.size(1), N = Bc.size(0);
+    if (!Out.is_contiguous() || Out.size(0) != M || Out.size(1) != N) {
+        return at::mm_out(Out, Ac, Bc.t());
+    }
+    const auto& plan = get_plan(M, N, K);
+    if (!plan.valid) {
+        return at::mm_out(Out, Ac, Bc.t());
+    }
+    float alpha = 1.0f, beta = 0.0f;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cublasStatus_t st = cublasLtMatmul(
+        g_lt, g_desc_tn_f32,
+        &alpha, Bc.data_ptr(), plan.layA,
+        Ac.data_ptr(), plan.layB,
+        &beta, Out.data_ptr(), plan.layC,
+        Out.data_ptr(), plan.layC,
+        &plan.algo, g_ws, g_ws_bytes, stream
+    );
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        return at::mm_out(Out, Ac, Bc.t());
+    }
+    return Out;
+}
+
 void init_scratch() { ensure_init(); }
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("init_scratch", &init_scratch);
     m.def("bf16_lt_linear_v2", &bf16_lt_linear_v2);
+    m.def("bf16_lt_linear_v2_out", &bf16_lt_linear_v2_out);
 }

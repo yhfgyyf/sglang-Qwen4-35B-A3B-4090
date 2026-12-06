@@ -1388,7 +1388,15 @@ def commit_mamba_states_after_verify(
             accept_lens=accept_lens,
             last_correct_step_indices=last_correct_step_indices,
             max_spec_len=draft_token_num,
-            fold_every_commit=spec_state.temporal.dtype != torch.float32,
+            fold_every_commit=(
+                False
+                if (
+                    os.environ.get("SGLANG_QWEN4_REPLAYSSM_LAZY_FOLD_BF16", "1") == "1"
+                    and get_exec().mamba.enable_mamba_extra_buffer
+                    and int(spec_state.replayssm_d.shape[-2]) > int(draft_token_num)
+                )
+                else (spec_state.temporal.dtype != torch.float32)
+            ),
             mamba_track_indices=replay_track_indices,
             mamba_steps_to_track=mamba_steps_to_track,
             src_indices_raw=src_indices_raw,

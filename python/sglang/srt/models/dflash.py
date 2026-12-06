@@ -178,6 +178,22 @@ def _project_candidate_logits(
             and weight.dtype == torch.bfloat16
         ):
             return bf16_gemm_dispatch(h, weight[:num_org], None)
+        if (
+            os.environ.get("SGLANG_QWEN4_SM89_BF16_LT_V2", "0") == "1"
+            and os.environ.get("SGLANG_QWEN4_SM89_LT_LM_HEAD", "1") == "1"
+            and h.is_cuda
+            and h.dtype == torch.bfloat16
+            and h.dim() == 2
+            and 64 < h.shape[0] <= 512
+            and weight.dtype == torch.bfloat16
+            and weight.is_contiguous()
+            and num_org >= 100000
+            and weight.shape[1] == 2048
+        ):
+            from sglang.srt.layers.sm89_qwen4_p5_helpers import get_bf16_lt_v2_ext
+            _lt2_df = get_bf16_lt_v2_ext()
+            if _lt2_df is not None:
+                return _lt2_df.bf16_lt_linear_v2(h, weight[:num_org])
         return torch.matmul(h, weight[:num_org].T)
     # A packed weight can't be row-sliced to the org vocab like the dense path,
     # and flashinfer's radix top-k only reads dense rows (a crop view would be

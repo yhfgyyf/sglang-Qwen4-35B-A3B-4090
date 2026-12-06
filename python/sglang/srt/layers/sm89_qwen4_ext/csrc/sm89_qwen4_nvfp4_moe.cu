@@ -29,6 +29,7 @@
 #include <cuda_fp8.h>
 #include <cstdint>
 #include <algorithm>
+#include <cstdlib>
 
 namespace sm89_nvfp4_moe {
 
@@ -63,9 +64,15 @@ __device__ __forceinline__ void red_add_f32(float* addr, float val) {
     asm volatile("red.global.add.f32 [%0], %1;\n" :: "l"(addr), "f"(val));
 }
 
+
 __device__ __forceinline__ void st_global_cs_v4(void* addr, uint4 v) {
     asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n"
                  :: "l"(addr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+}
+
+__device__ __forceinline__ void st_global_cs_v2(void* addr, uint2 v) {
+    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};\n"
+                 :: "l"(addr), "r"(v.x), "r"(v.y));
 }
 
 __device__ __forceinline__ float warp_max_f32(float v) {
@@ -802,6 +809,106 @@ align_fused_small_k(
     }
 }
 
+// Single-launch fused align + quant_tok + zero(out_f32) for small-M decode (eliminates 2 kernel launches/layer!)
+__global__ void __launch_bounds__(256)
+align_quant_zero_small_k(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ teid,
+    int32_t* __restrict__ sl,
+    int32_t* __restrict__ nt_out,
+    const __nv_bfloat16* __restrict__ X,
+    uint8_t* __restrict__ Q,
+    float* __restrict__ S,
+    float* __restrict__ out_f32,
+    int M, int H, int R, int E, int BM, int q_blocks, int64_t z_n4
+) {
+    int bid = blockIdx.x;
+    int tid = threadIdx.x;
+    if (bid == 0) {
+        __shared__ int32_t s_cnt[256];
+        __shared__ int32_t s_cur[256];
+        __shared__ int32_t s_warp_t[8];
+        s_cnt[tid] = 0;
+        __syncthreads();
+        for (int i = tid; i < R; i += 256) {
+            int e = topk_ids[i];
+            if (e >= 0 && e < E) atomicAdd(&s_cnt[e], 1);
+        }
+        __syncthreads();
+        int c = (tid < E) ? s_cnt[tid] : 0;
+        int t = (c + BM - 1) / BM;
+        int lane = tid & 31, wid = tid >> 5;
+        int pt = t;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            int v = __shfl_up_sync(0xffffffffu, pt, off);
+            if (lane >= off) pt += v;
+        }
+        if (lane == 31) s_warp_t[wid] = pt;
+        __syncthreads();
+        if (tid < 8) {
+            int wt = s_warp_t[tid];
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                int v = __shfl_up_sync(0xffu, wt, off);
+                if (tid >= off) wt += v;
+            }
+            s_warp_t[tid] = wt;
+        }
+        __syncthreads();
+        int my_ts = ((wid > 0) ? s_warp_t[wid - 1] : 0) + pt - t;
+        if (tid < E) {
+            s_cur[tid] = my_ts * BM;
+            for (int j = 0; j < t; ++j) teid[my_ts + j] = tid;
+            int pad = t * BM;
+            int base = my_ts * BM;
+            for (int j = c; j < pad; ++j) sl[base + j] = R;
+        }
+        if (tid == 255) *nt_out = s_warp_t[7];
+        __syncthreads();
+        for (int i = tid; i < R; i += 256) {
+            int e = topk_ids[i];
+            if (e >= 0 && e < E) sl[atomicAdd(&s_cur[e], 1)] = i;
+        }
+        return;
+    }
+    if (bid <= q_blocks) {
+        int q_bid = bid - 1;
+        int row = q_bid * 8 + (tid >> 5);
+        if (row >= M) return;
+        int lane = tid & 31;
+        const __nv_bfloat16* xr = X + static_cast<int64_t>(row) * H;
+        uint8_t* qr = Q + static_cast<int64_t>(row) * H;
+        float am = 0.0f;
+        for (int c = lane * 8; c < H; c += 256) {
+            uint4 raw = *reinterpret_cast<const uint4*>(xr + c);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f = __bfloat1622float2(b2[j]);
+                am = fmaxf(am, fmaxf(fabsf(f.x), fabsf(f.y)));
+            }
+        }
+        am = warp_max_f32(am);
+        float sc = fmaxf(am, 1e-10f) * (1.0f / 448.0f), inv = 1.0f / sc;
+        if (lane == 0) S[row] = sc;
+        for (int c = lane * 8; c < H; c += 256) {
+            uint4 raw = *reinterpret_cast<const uint4*>(xr + c);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+            float2 f0 = __bfloat1622float2(b2[0]), f1 = __bfloat1622float2(b2[1]);
+            float2 f2 = __bfloat1622float2(b2[2]), f3 = __bfloat1622float2(b2[3]);
+            *reinterpret_cast<uint2*>(qr + c) = make_uint2(
+                f32x4_to_e4m3x4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv),
+                f32x4_to_e4m3x4(f2.x * inv, f2.y * inv, f3.x * inv, f3.y * inv));
+        }
+        return;
+    }
+    int64_t z_idx = static_cast<int64_t>(bid - 1 - q_blocks) * 256 + tid;
+    if (z_idx < z_n4) {
+        reinterpret_cast<float4*>(out_f32)[z_idx] = make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+}
+
 // Parallel warp-scan + pad for large R > 2048 (Prefill)
 __global__ void __launch_bounds__(256)
 align_scan_k(const int32_t* __restrict__ topk_ids, int32_t* __restrict__ ec, int32_t* __restrict__ ets,
@@ -891,6 +998,55 @@ f32_to_bf16_k(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, int
     float4 f = reinterpret_cast<const float4*>(in)[i];
     __nv_bfloat162 o[2] = {__floats2bfloat162_rn(f.x, f.y), __floats2bfloat162_rn(f.z, f.w)};
     reinterpret_cast<uint2*>(out)[i] = *reinterpret_cast<const uint2*>(o);
+}
+
+// Convert slab-ordered [H/256, M, 256] FP32 -> row-major [M, H] BF16 (100% coalesced 128B reads & 64B writes)
+__global__ void __launch_bounds__(256)
+f32_slab_to_bf16_k(const float* __restrict__ in_slab, __nv_bfloat16* __restrict__ out, int M, int H) {
+    // Each warp converts 1 (nb2, tok) row of 256 floats -> 256 BF16s (8 floats / lane via 2x float4)
+    int n_slabs = H >> 8;
+    int warp_idx = (blockIdx.x * 8) + (threadIdx.x >> 5);
+    int total_rows = n_slabs * M;
+    if (warp_idx >= total_rows) return;
+    int nb2 = warp_idx / M;
+    int tok = warp_idx - nb2 * M;
+    int lane = threadIdx.x & 31;
+    const float* sp = in_slab + static_cast<int64_t>(warp_idx) * 256;
+    __nv_bfloat16* dp = out + static_cast<int64_t>(tok) * H + nb2 * 256;
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        int c4 = p * 128 + lane * 4;
+        float4 f = *reinterpret_cast<const float4*>(sp + c4);
+        __nv_bfloat162 o[2] = {__floats2bfloat162_rn(f.x, f.y), __floats2bfloat162_rn(f.z, f.w)};
+        st_global_cs_v2(dp + c4, *reinterpret_cast<const uint2*>(o));
+    }
+}
+
+// Read L2-resident FP32 slab [n_cur, M, 256], write BF16 to out[:, nb2_base*256..], and re-zero slab in L2!
+__global__ void __launch_bounds__(256)
+f32_slab_convert_and_zero_k(
+    float* __restrict__ slab,
+    __nv_bfloat16* __restrict__ out,
+    int M, int H, int nb2_base, int n_cur, bool do_rezero
+) {
+    int warp_idx = (blockIdx.x * 8) + (threadIdx.x >> 5);
+    int total_rows = n_cur * M;
+    if (warp_idx >= total_rows) return;
+    int s_loc = warp_idx / M;
+    int tok = warp_idx - s_loc * M;
+    int nb2 = nb2_base + s_loc;
+    int lane = threadIdx.x & 31;
+    float* sp = slab + static_cast<int64_t>(warp_idx) * 256;
+    __nv_bfloat16* dp = out + static_cast<int64_t>(tok) * H + nb2 * 256;
+    const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        int c4 = p * 128 + lane * 4;
+        float4 f = *reinterpret_cast<const float4*>(sp + c4);
+        if (do_rezero) *reinterpret_cast<float4*>(sp + c4) = z4;
+        __nv_bfloat162 o[2] = {__floats2bfloat162_rn(f.x, f.y), __floats2bfloat162_rn(f.z, f.w)};
+        st_global_cs_v2(dp + c4, *reinterpret_cast<const uint2*>(o));
+    }
 }
 
 template <int BM, int STAGES>
@@ -1146,7 +1302,7 @@ struct alignas(128) W4A8WideSmem {
     float   dA_tw[64];
 };
 
-template <bool IS_GEMM1, int STAGES>
+template <bool IS_GEMM1, int STAGES, int RED_MODE = 0>
 __global__ void __launch_bounds__(256, 2)
 w4a8_8w_bn256_kernel(
     const uint8_t* __restrict__ A_q,
@@ -1155,20 +1311,21 @@ w4a8_8w_bn256_kernel(
     const uint8_t* __restrict__ Ws_mma,
     const float* __restrict__ Ws2,
     const float* __restrict__ topk_w,
-    __nv_bfloat16* __restrict__ Out,
+    void* __restrict__ Out_raw,
     const int32_t* __restrict__ sorted_token_ids,
     const int32_t* __restrict__ tile_expert_ids,
     const int32_t* __restrict__ num_tiles_ptr,
-    int R, int topk, int N, int K, int s2_stride
+    int R, int topk, int N, int K, int s2_stride, int nb2_offset = 0
 ) {
     constexpr int BM = 64;
     constexpr int BN = 256;
     constexpr int BK = 64;
 
-    int tile_m = blockIdx.y;
+    int tile_m = (RED_MODE == 2) ? blockIdx.x : blockIdx.y;
     if (tile_m >= *num_tiles_ptr) return;
 
-    int nb2 = blockIdx.x;
+    int nb2_loc = (RED_MODE == 2) ? blockIdx.y : blockIdx.x;
+    int nb2 = nb2_loc + nb2_offset;
     int N_blocks = N >> 7;
     int nb_lo = IS_GEMM1 ? nb2 : (nb2 * 2);
     int nb_hi = IS_GEMM1 ? (nb2 + (N_blocks >> 1)) : (nb_lo + 1);
@@ -1353,14 +1510,78 @@ w4a8_8w_bn256_kernel(
                     ob[j] = __floats2bfloat162_rn(fast_silu(gf.x) * uf.x, fast_silu(gf.y) * uf.y);
                 }
                 // Normal L2 write-back so quant_tok_k hits 64 MiB inter in 72 MiB L2 Cache!
-                *reinterpret_cast<uint4*>(Out + static_cast<int64_t>(sl) * half_N + gcol_base) = ov;
+                *reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(Out_raw) + static_cast<int64_t>(sl) * half_N + gcol_base) = ov;
+            }
+        }
+    } else if constexpr (RED_MODE == 1) {
+        // Direct register red.global.add.f32 -> L2-resident Out_f32 [M, H] (0 SMEM barriers!)
+        float* Out_f32 = reinterpret_cast<float*>(Out_raw);
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            int r0 = mi * 16 + gid, r1 = r0 + 8;
+            int sl0 = smem.slots[r0], sl1 = smem.slots[r1];
+            float s0 = ws2_lo * smem.dA_tw[r0], s1 = ws2_lo * smem.dA_tw[r1];
+            int tok0 = sl0 / topk, tok1 = sl1 / topk;
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                int col = n_block + wn_strip_base * 8 + ni * 8 + tid_g * 2;
+                if (sl0 < R) {
+                    float* dp = Out_f32 + static_cast<int64_t>(tok0) * N + col;
+                    red_add_f32(dp + 0, acc[mi][ni][0] * s0);
+                    red_add_f32(dp + 1, acc[mi][ni][1] * s0);
+                }
+                if (sl1 < R) {
+                    float* dp = Out_f32 + static_cast<int64_t>(tok1) * N + col;
+                    red_add_f32(dp + 0, acc[mi][ni][2] * s1);
+                    red_add_f32(dp + 1, acc[mi][ni][3] * s1);
+                }
+            }
+        }
+    } else if constexpr (RED_MODE == 2) {
+        // GEMM2 Coalesced FP32 Reduction directly into L2-resident Out_f32 [M, H] (67 MB < 72 MB L2!)
+        constexpr int F32_STRIDE = 260;
+        float* s_f32 = reinterpret_cast<float*>(smem.A);
+        float* Out_f32 = reinterpret_cast<float*>(Out_raw);
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            if (half == 1) __syncthreads();
+#pragma unroll
+            for (int mi_l = 0; mi_l < 2; ++mi_l) {
+                int mi = half * 2 + mi_l;
+                int r_loc0 = mi_l * 16 + gid, r_loc1 = r_loc0 + 8;
+                float s0 = ws2_lo * smem.dA_tw[half * 32 + r_loc0];
+                float s1 = ws2_lo * smem.dA_tw[half * 32 + r_loc1];
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    int lcol = wn_strip_base * 8 + ni * 8 + tid_g * 2;
+                    s_f32[r_loc0 * F32_STRIDE + lcol + 0] = acc[mi][ni][0] * s0;
+                    s_f32[r_loc0 * F32_STRIDE + lcol + 1] = acc[mi][ni][1] * s0;
+                    s_f32[r_loc1 * F32_STRIDE + lcol + 0] = acc[mi][ni][2] * s1;
+                    s_f32[r_loc1 * F32_STRIDE + lcol + 1] = acc[mi][ni][3] * s1;
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                int r_loc = it * 8 + warp_n;
+                int sl = smem.slots[half * 32 + r_loc];
+                if (sl < R) {
+                    int tok = sl / topk;
+                    int M_tok = R / topk;
+                    float* dst_row = Out_f32 + (static_cast<int64_t>(nb2_loc) * M_tok + tok) * 256;
+                    const float* src_row = s_f32 + r_loc * F32_STRIDE;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        int col = j * 32 + lane;
+                        red_add_f32(dst_row + col, src_row[col]);
+                    }
+                }
             }
         }
     } else {
-        // GEMM2: Stride 264 BF16 (528 B = 132 banks = 4 mod 32, 16B-aligned): 64*528 = 33792B < 39936B
-        // Gives 0% SMEM store bank conflicts AND 0% SMEM load bank conflicts + 512B streaming stores!
         constexpr int OUT_STRIDE = 264;
         __nv_bfloat16* s_out = reinterpret_cast<__nv_bfloat16*>(smem.A);
+        __nv_bfloat16* Out = reinterpret_cast<__nv_bfloat16*>(Out_raw);
 #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
             int r0 = mi * 16 + gid, r1 = r0 + 8;
@@ -1404,8 +1625,10 @@ static void init_smem_carveouts_once() {
     cudaFuncSetAttribute(w4a8_4w_gemm_kernel<false, 16, 3, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(w4a8_4w_gemm_kernel<false, 32, 3, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(w4a8_4w_gemm_kernel<false, 64, 3, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    cudaFuncSetAttribute(w4a8_8w_bn256_kernel<true,  3>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    cudaFuncSetAttribute(w4a8_8w_bn256_kernel<false, 3>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(w4a8_8w_bn256_kernel<true,  3, 0>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(w4a8_8w_bn256_kernel<false, 3, 0>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(w4a8_8w_bn256_kernel<false, 3, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(w4a8_8w_bn256_kernel<false, 3, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     initialized = true;
 }
 
@@ -1493,7 +1716,7 @@ torch::Tensor nvfp4_moe_w4a8_fp8(
     torch::Tensor w13_mma, torch::Tensor w13s_mma, torch::Tensor w13_s2,
     torch::Tensor w2_mma,  torch::Tensor w2s_mma,  torch::Tensor w2_s2,
     torch::Tensor topk_weights, torch::Tensor topk_ids,
-    int force_bm = 0
+    int force_bm = 0, int pf_red_mode = -1, int opt_small = 1
 ) {
     int M = static_cast<int>(x.size(0));
     int H = static_cast<int>(x.size(1));
@@ -1511,8 +1734,24 @@ torch::Tensor nvfp4_moe_w4a8_fp8(
         else                BM = 64;
     }
     bool use_red = (M <= 1024);
+    if (pf_red_mode < 0) {
+        static int env_slab = -1;
+        if (env_slab < 0) {
+            const char* e = std::getenv("SGLANG_QWEN4_SM89_NVFP4_MOE_SLAB_RED");
+            env_slab = (e && e[0] == '0') ? 0 : 1;
+        }
+        if (env_slab == 0) {
+            pf_red_mode = 0;
+        } else if (M <= 2048) {
+            pf_red_mode = 2; // 8-slab single launch (<= 16 MB in L2)
+        } else if (M <= 4096) {
+            pf_red_mode = 4; // 2-slab reusable (8.4 MB in L2)
+        } else {
+            pf_red_mode = 3; // 1-slab reusable (8.39 MB in L2 @ M=8192!)
+        }
+    }
 
-    int max_tiles = (R + BM - 1) / BM + E;
+    int max_tiles = opt_small ? std::min(R, (R + BM - 1) / BM + E) : ((R + BM - 1) / BM + E);
     auto stream = at::cuda::getCurrentCUDAStream();
     auto opt_i = torch::TensorOptions().dtype(torch::kInt32).device(x.device());
     auto opt_f = torch::TensorOptions().dtype(torch::kFloat32).device(x.device());
@@ -1526,27 +1765,40 @@ torch::Tensor nvfp4_moe_w4a8_fp8(
     int32_t* teid = nt + 1;
     int32_t* sl   = teid + max_tiles;
 
-    if (R <= 2048 && E <= 256) {
-        align_fused_small_k<<<1, 256, 0, stream>>>(
-            topk_ids.data_ptr<int32_t>(), teid, sl, nt, R, E, BM);
-    } else {
-        align_scan_k<<<1, 256, 0, stream>>>(topk_ids.data_ptr<int32_t>(), ec, ets, ecur, teid, nt, R, E, BM);
-        align_scatter_k<<<(R + 255) / 256, 256, 0, stream>>>(topk_ids.data_ptr<int32_t>(), ecur, sl, R, E);
-        align_pad_k<<<E, 128, 0, stream>>>(ec, ets, sl, R, BM);
-    }
-
     auto a1_q = torch::empty({M, H}, opt_u8);
     auto a1_s = torch::empty({M}, opt_f);
-    quant_tok_k<<<(M + 7) / 8, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
-        a1_q.data_ptr<uint8_t>(), a1_s.data_ptr<float>(), M, H);
+    torch::Tensor out_f32;
+    bool fused_prep = (opt_small != 0) && use_red && (M <= 32) && (R <= 2048) && (E <= 256);
+    if (fused_prep) {
+        out_f32 = torch::empty({M, H}, opt_f);
+        int q_blocks = (M + 7) / 8;
+        int64_t z_n4 = (static_cast<int64_t>(M) * H) >> 2;
+        int z_blocks = static_cast<int>((z_n4 + 255) / 256);
+        align_quant_zero_small_k<<<1 + q_blocks + z_blocks, 256, 0, stream>>>(
+            topk_ids.data_ptr<int32_t>(), teid, sl, nt,
+            reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+            a1_q.data_ptr<uint8_t>(), a1_s.data_ptr<float>(),
+            out_f32.data_ptr<float>(), M, H, R, E, BM, q_blocks, z_n4);
+    } else {
+        if (R <= 2048 && E <= 256) {
+            align_fused_small_k<<<1, 256, 0, stream>>>(
+                topk_ids.data_ptr<int32_t>(), teid, sl, nt, R, E, BM);
+        } else {
+            align_scan_k<<<1, 256, 0, stream>>>(topk_ids.data_ptr<int32_t>(), ec, ets, ecur, teid, nt, R, E, BM);
+            align_scatter_k<<<(R + 255) / 256, 256, 0, stream>>>(topk_ids.data_ptr<int32_t>(), ecur, sl, R, E);
+            align_pad_k<<<E, 128, 0, stream>>>(ec, ets, sl, R, BM);
+        }
+        quant_tok_k<<<(M + 7) / 8, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+            a1_q.data_ptr<uint8_t>(), a1_s.data_ptr<float>(), M, H);
+    }
 
     auto a2_q = torch::empty({R, I}, opt_u8);
     auto a2_s = torch::empty({R}, opt_f);
     if (BM == 64 && ((2 * I) % 256 == 0)) {
         // Fused Gate+Up SiLU*Mul writes [R, I] (64 MiB -> stays L2-resident!) then single-pass quant_tok_k!
         auto inter = torch::empty({R, I}, x.options());
-        w4a8_8w_bn256_kernel<true, 3><<<dim3((2 * I) / 256, max_tiles), 256, sizeof(W4A8WideSmem<3>), stream>>>(
+        w4a8_8w_bn256_kernel<true, 3, 0><<<dim3((2 * I) / 256, max_tiles), 256, sizeof(W4A8WideSmem<3>), stream>>>(
             a1_q.data_ptr<uint8_t>(), a1_s.data_ptr<float>(),
             w13_mma.data_ptr<uint8_t>(), reinterpret_cast<const uint8_t*>(w13s_mma.data_ptr()),
             w13_s2.data_ptr<float>(), nullptr, reinterpret_cast<__nv_bfloat16*>(inter.data_ptr()),
@@ -1578,7 +1830,7 @@ torch::Tensor nvfp4_moe_w4a8_fp8(
     }
 
     if (use_red) {
-        auto out_f32 = torch::zeros({M, H}, opt_f);
+        if (!fused_prep) out_f32 = torch::zeros({M, H}, opt_f);
         if (BM == 64) {
             w4a8_4w_gemm_kernel<false, 64, 3, true><<<dim3(H / 128, max_tiles), 128, sizeof(W4A8Smem<64, 3>), stream>>>(
                 a2_q.data_ptr<uint8_t>(), a2_s.data_ptr<float>(),
@@ -1604,13 +1856,59 @@ torch::Tensor nvfp4_moe_w4a8_fp8(
             out_f32.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), n4);
         return out;
     } else {
-        auto c2 = torch::empty({R, H}, x.options());
-        if (BM == 64 && (H % 256 == 0)) {
-            w4a8_8w_bn256_kernel<false, 3><<<dim3(H / 256, max_tiles), 256, sizeof(W4A8WideSmem<3>), stream>>>(
+        if (BM == 64 && (H % 256 == 0) && pf_red_mode == 1) {
+            auto pf_out_f32 = torch::zeros({M, H}, opt_f);
+            w4a8_8w_bn256_kernel<false, 3, 1><<<dim3(H / 256, max_tiles), 256, sizeof(W4A8WideSmem<3>), stream>>>(
                 a2_q.data_ptr<uint8_t>(), a2_s.data_ptr<float>(),
                 w2_mma.data_ptr<uint8_t>(), reinterpret_cast<const uint8_t*>(w2s_mma.data_ptr()),
                 w2_s2.data_ptr<float>(), topk_weights.data_ptr<float>(),
-                reinterpret_cast<__nv_bfloat16*>(c2.data_ptr()), sl, teid, nt, R, topk, H, I, 1);
+                pf_out_f32.data_ptr(), sl, teid, nt, R, topk, H, I, 1);
+            auto out = torch::empty({M, H}, x.options());
+            int64_t n4 = (static_cast<int64_t>(M) * H) >> 2;
+            f32_to_bf16_k<<<(n4 + 255) / 256, 256, 0, stream>>>(
+                pf_out_f32.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), n4);
+            return out;
+        } else if (BM == 64 && (H % 256 == 0) && pf_red_mode == 2) {
+            int n_slabs = H >> 8;
+            auto pf_out_f32 = torch::zeros({n_slabs, M, 256}, opt_f);
+            w4a8_8w_bn256_kernel<false, 3, 2><<<dim3(max_tiles, n_slabs), 256, sizeof(W4A8WideSmem<3>), stream>>>(
+                a2_q.data_ptr<uint8_t>(), a2_s.data_ptr<float>(),
+                w2_mma.data_ptr<uint8_t>(), reinterpret_cast<const uint8_t*>(w2s_mma.data_ptr()),
+                w2_s2.data_ptr<float>(), topk_weights.data_ptr<float>(),
+                pf_out_f32.data_ptr(), sl, teid, nt, R, topk, H, I, 1);
+            auto out = torch::empty({M, H}, x.options());
+            int total_rows = n_slabs * M;
+            f32_slab_to_bf16_k<<<(total_rows + 7) / 8, 256, 0, stream>>>(
+                pf_out_f32.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), M, H);
+            return out;
+        } else if (BM == 64 && (H % 256 == 0) && (pf_red_mode == 3 || pf_red_mode == 4)) {
+            int n_slabs = H >> 8;
+            int s_pass = (pf_red_mode == 3) ? 1 : 2;
+            if (s_pass > n_slabs) s_pass = n_slabs;
+            auto slab = torch::zeros({s_pass, M, 256}, opt_f);
+            auto out = torch::empty({M, H}, x.options());
+            for (int nb2_base = 0; nb2_base < n_slabs; nb2_base += s_pass) {
+                int n_cur = std::min(s_pass, n_slabs - nb2_base);
+                w4a8_8w_bn256_kernel<false, 3, 2><<<dim3(max_tiles, n_cur), 256, sizeof(W4A8WideSmem<3>), stream>>>(
+                    a2_q.data_ptr<uint8_t>(), a2_s.data_ptr<float>(),
+                    w2_mma.data_ptr<uint8_t>(), reinterpret_cast<const uint8_t*>(w2s_mma.data_ptr()),
+                    w2_s2.data_ptr<float>(), topk_weights.data_ptr<float>(),
+                    slab.data_ptr(), sl, teid, nt, R, topk, H, I, 1, nb2_base);
+                int total_rows = n_cur * M;
+                bool rezero = (nb2_base + s_pass < n_slabs);
+                f32_slab_convert_and_zero_k<<<(total_rows + 7) / 8, 256, 0, stream>>>(
+                    slab.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+                    M, H, nb2_base, n_cur, rezero);
+            }
+            return out;
+        }
+        auto c2 = torch::empty({R, H}, x.options());
+        if (BM == 64 && (H % 256 == 0)) {
+            w4a8_8w_bn256_kernel<false, 3, 0><<<dim3(H / 256, max_tiles), 256, sizeof(W4A8WideSmem<3>), stream>>>(
+                a2_q.data_ptr<uint8_t>(), a2_s.data_ptr<float>(),
+                w2_mma.data_ptr<uint8_t>(), reinterpret_cast<const uint8_t*>(w2s_mma.data_ptr()),
+                w2_s2.data_ptr<float>(), topk_weights.data_ptr<float>(),
+                c2.data_ptr(), sl, teid, nt, R, topk, H, I, 1);
         } else if (BM == 64) {
             w4a8_4w_gemm_kernel<false, 64, 3, false><<<dim3(H / 128, max_tiles), 128, sizeof(W4A8Smem<64, 3>), stream>>>(
                 a2_q.data_ptr<uint8_t>(), a2_s.data_ptr<float>(),
@@ -1667,7 +1965,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "SM89 W4A8 FP8 QMMA.16832 Grouped GEMM on unified MMA-strip weights",
           py::arg("x"), py::arg("w13_mma"), py::arg("w13s_mma"), py::arg("w13_s2"),
           py::arg("w2_mma"), py::arg("w2s_mma"), py::arg("w2_s2"),
-          py::arg("topk_weights"), py::arg("topk_ids"), py::arg("force_bm") = 0);
+          py::arg("topk_weights"), py::arg("topk_ids"),
+          py::arg("force_bm") = 0, py::arg("pf_red_mode") = -1, py::arg("opt_small") = 1);
     m.def("nvfp4_moe_forward", &sm89_nvfp4_moe::nvfp4_moe_forward,
           "SM89 Dual-Regime NVFP4 MoE forward (Decode GEMV <= m_split, W4A8 FP8 QMMA > m_split)",
           py::arg("x"), py::arg("w13_mma"), py::arg("w13s_mma"), py::arg("w13_s2"),

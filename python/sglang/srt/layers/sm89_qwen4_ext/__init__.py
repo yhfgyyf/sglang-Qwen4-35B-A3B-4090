@@ -44,6 +44,7 @@ EXTENSION_SPECS: Dict[str, tuple[str, str, Optional[str]]] = {
     "p2_final": ("sm89_qwen4_p2_final", "sm89_qwen4_p2_final.cu", "SGLANG_QWEN4_SM89_P2_FINAL_SO"),
     "p2_tc": ("sm89_qwen4_fp8_p2_tc", "sm89_qwen4_fp8_p2_tc.cu", "SGLANG_QWEN4_SM89_P2_TC_SO"),
     "replayssm": ("sm89_qwen4_replayssm", "sm89_qwen4_replayssm.cu", "SGLANG_QWEN4_SM89_REPLAYSSM_SO"),
+    "fast_logits": ("sm89_qwen4_fast_logits", "sm89_qwen4_fast_logits.cu", "SGLANG_QWEN4_SM89_FAST_LOGITS_SO"),
 }
 
 _EXTRA_LDFLAGS: Dict[str, list[str]] = {
@@ -150,8 +151,11 @@ def load_sm89_ext(key: str, *, allow_jit: bool = True, init_scratch: bool = True
         if cand.is_file():
             try:
                 mod = _load_so_file(mod_name, cand)
-                if init_scratch and hasattr(mod, "init_scratch") and not torch.cuda.is_current_stream_capturing():
-                    mod.init_scratch()
+                if init_scratch and not torch.cuda.is_current_stream_capturing():
+                    if hasattr(mod, "init_scratch"):
+                        mod.init_scratch()
+                    if hasattr(mod, "init_decode_tc_scratch"):
+                        mod.init_decode_tc_scratch()
                 _EXT_CACHE[key] = mod
                 return mod
             except OSError as exc:
@@ -166,8 +170,11 @@ def load_sm89_ext(key: str, *, allow_jit: bool = True, init_scratch: bool = True
             logger.info("[SM89-Qwen4] JIT compiling %s from %s (one-time per Torch/CUDA ABI)...", mod_name, cu_file)
             so_path = build_sm89_ext(key, into_pkg_lib=False, verbose=False)
             mod = _load_so_file(mod_name, so_path)
-            if init_scratch and hasattr(mod, "init_scratch") and not torch.cuda.is_current_stream_capturing():
-                mod.init_scratch()
+            if init_scratch and not torch.cuda.is_current_stream_capturing():
+                if hasattr(mod, "init_scratch"):
+                    mod.init_scratch()
+                if hasattr(mod, "init_decode_tc_scratch"):
+                    mod.init_decode_tc_scratch()
             _EXT_CACHE[key] = mod
             return mod
         except Exception as exc:

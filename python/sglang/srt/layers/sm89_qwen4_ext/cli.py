@@ -33,13 +33,17 @@ DEFAULT_SM89_SHARED_ENV: dict[str, str] = {
     # FlashInfer SM89 GDN (FI-SM89-Opt) with FlashQLA v3 fallback
     "SGLANG_QWEN4_SM89_FI_GDN": "1",
     "SGLANG_QWEN4_SM89_FLASHQLA_GDN": "1",
-    # v2.1.0 Shared P0-P3 Hardware-Audit Kernels (BF16 cuBLASLt v2 + HC Mix v6/M>=17 + GateUp 64CTA + ReplaySSM v6)
+    # Shared P0-P5 Hardware-Audit Kernels (BF16 cuBLASLt v2 + HC Mix v7/M>=17 + GateUp 64CTA + Fast Logits + GDN Fused Norm + ReplaySSM v8 + Lazy Fold)
     "SGLANG_QWEN4_SM89_BF16_LT_V2": "1",
     "SGLANG_QWEN4_SM89_HC_DEC_V6": "1",
     "SGLANG_QWEN4_SM89_HC_MIN_M": "17",
     "SGLANG_QWEN4_SM89_GATEUP_64": "1",
+    "SGLANG_QWEN4_SM89_FAST_LOGITS": "1",
+    "SGLANG_QWEN4_SM89_GDN_FUSED_NORM_SPLIT": "1",
+    "SGLANG_QWEN4_SM89_LT_LM_HEAD": "1",
     "SGLANG_QWEN4_SM89_REPLAYSSM": "1",
-    "SGLANG_QWEN4_SM89_REPLAYSSM_MAX_B": "16",
+    "SGLANG_QWEN4_SM89_REPLAYSSM_MAX_B": "32",
+    "SGLANG_QWEN4_REPLAYSSM_LAZY_FOLD_BF16": "1",
     # Safe DFlash2 CUDA Graph flags
     "SGLANG_OPT_DFLASH_AUX_GRAPH": "0",
     "SGLANG_OPT_DFLASH_COMMIT_METADATA": "0",
@@ -85,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="sglang-qwen4-4090",
         description=(
             "Launch Qwen4-35B-A3B (NVFP4 or FP8, auto-detected) on single RTX 4090 48GB "
-            "with 17 SM89 CUDA extensions, FI-SM89-Opt FlashInfer SM89 GDN, ReplaySSM, "
+            "with 18 SM89 CUDA extensions, FI-SM89-Opt FlashInfer SM89 GDN, ReplaySSM v8 + Lazy Fold, "
             "DFlash2-FP8, and NVFP4 Radix Prefix Cache / Memory HiCache."
         ),
     )
@@ -183,6 +187,7 @@ def main(argv: list[str] | None = None) -> int:
         env.setdefault("SGLANG_QWEN4_SM89_MOE_8TOK", "0")
         env.setdefault("SGLANG_QWEN4_SM89_NVFP4_MOE", "1")
         env.setdefault("SGLANG_QWEN4_SM89_NVFP4_MOE_SPLIT", "4")
+        env.setdefault("SGLANG_QWEN4_SM89_NVFP4_MOE_SLAB_RED", "1")
         env.setdefault("SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT", "0")
     else:
         env.setdefault("SGLANG_QWEN4_SM89_MOE", "1")
@@ -197,11 +202,11 @@ def main(argv: list[str] | None = None) -> int:
     env["SGLANG_QSA_HOST_KV_SLOTS"] = str(args.host_kv_slots)
     env.setdefault("CUDA_HOME", "/usr/local/cuda")
 
-    replay_args: list[str] = (
-        []
-        if "--enable-linear-replayssm-spec" in extra_args
-        else ["--enable-linear-replayssm-spec"]
-    )
+    replay_args: list[str] = []
+    if "--enable-linear-replayssm-spec" not in extra_args:
+        replay_args.append("--enable-linear-replayssm-spec")
+    if "--linear-replayssm-cache-len" not in extra_args:
+        replay_args.extend(["--linear-replayssm-cache-len", "32"])
 
     if args.disable_radix_cache:
         cache_args: list[str] = [

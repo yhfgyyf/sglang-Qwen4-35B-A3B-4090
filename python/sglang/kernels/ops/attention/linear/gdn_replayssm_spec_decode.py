@@ -884,6 +884,7 @@ def _advance_gdn_spec_cursors_kernel(
     STRIDE_WP: tl.constexpr = 1,
     STRIDE_CB: tl.constexpr = 1,
     STRIDE_FL: tl.constexpr = 1,
+    MARGIN_MULT: tl.constexpr = 2,
 ):
     offs = tl.arange(0, BLOCK)
     row_mask = offs < n_rows
@@ -936,7 +937,7 @@ def _advance_gdn_spec_cursors_kernel(
     if FOLD_EVERY_COMMIT:
         next_is_flush = (new_wp > 0).to(tl.int8)
     else:
-        next_is_flush = ((new_wp + 2 * MAX_SPEC_LEN) > MAX_CACHE_LEN).to(tl.int8)
+        next_is_flush = ((new_wp + MARGIN_MULT * MAX_SPEC_LEN) > MAX_CACHE_LEN).to(tl.int8)
 
     tl.store(write_pos_ptr + blk * STRIDE_WP, new_wp, mask=valid)
     tl.store(cache_base_ptr + blk * STRIDE_CB, new_base, mask=valid)
@@ -1010,11 +1011,11 @@ def _launch_gdn_spec(
     rawk_buf = rawk_cache if rawk_cache is not None else k_cache
     beta_buf = beta_cache if beta_cache is not None else g_cache
 
-    # SM89-P3-REPLAYSSM-V6: 0-spill 5-CTA/SM all-TC CUDA ReplaySSM (B=1: 2.55x, B=10: 1.25-1.46x!)
+    # SM89-P3-REPLAYSSM-V6: 0-spill 5-CTA/SM all-TC CUDA ReplaySSM (B=1: 2.43x, B=10: 1.20-1.44x!)
     import os as _os
     if (
         _os.environ.get("SGLANG_QWEN4_SM89_REPLAYSSM", "0") == "1"
-        and 0 < B <= int(_os.environ.get("SGLANG_QWEN4_SM89_REPLAYSSM_MAX_B", "16"))
+        and 0 < B <= int(_os.environ.get("SGLANG_QWEN4_SM89_REPLAYSSM_MAX_B", "32"))
         and K == 128
         and V == 128
         and max_spec_len <= 8
@@ -1051,6 +1052,9 @@ def _launch_gdn_spec(
         from sglang.srt.layers.sm89_qwen4_p5_helpers import get_replayssm_ext
         _rs = get_replayssm_ext()
         if _rs is not None:
+            if not getattr(_rs, "_sm89_rs_logged", False):
+                _rs._sm89_rs_logged = True
+                print(f"[SM89-P4b] ReplaySSM v8 Zero-SMEM-H0 CUDA active! B={B} K={K} V={V} L={max_cache_len} res={store_residual}", flush=True)
             _rs.gdn_replayssm_spec_circular_bf16(
                 q, k, v, a, b, A_log, dt_bias, out, checkpoint_state,
                 d_cache, k_cache, g_cache, rawv_buf, rawk_buf, beta_buf,
@@ -1062,6 +1066,9 @@ def _launch_gdn_spec(
             )
             return
 
+    if _os.environ.get("SGLANG_QWEN4_SM89_REPLAYSSM", "0") == "1" and B <= int(_os.environ.get("SGLANG_QWEN4_SM89_REPLAYSSM_MAX_B", "32")) and not getattr(_launch_gdn_spec, "_sm89_rs_miss_logged", False):
+        _launch_gdn_spec._sm89_rs_miss_logged = True
+        print(f"[SM89-P3-MISS] ReplaySSM fallback: B={B} K={K} V={V} S={max_spec_len} L={max_cache_len} h0={checkpoint_state.dtype}/{checkpoint_state.stride()} d={d_cache.dtype}/{d_cache.stride()} k={k_cache.dtype}/{k_cache.stride()} g={g_cache.dtype}/{g_cache.stride()} A={A_log.dtype} dt={dt_bias.dtype} wp={write_pos.dtype} cb={cache_base.dtype} fl={is_flush.dtype} q={q.stride()} a={a.stride()} b={b.stride()}", flush=True)
     grid = (triton.cdiv(V, BV), B, HV)
     gdn_replayssm_spec_circular_kernel[grid](
         q,
@@ -1372,6 +1379,7 @@ def commit_gdn_replayssm_spec(
     fold_every_commit: bool = False,
     cache_buf_len: int | None = None,
     null_block_id: int = 0,
+    immediate_fold: bool = False,
 ):
     """Advance request-keyed cursors once per verify step (device-only).
 
@@ -1404,6 +1412,7 @@ def commit_gdn_replayssm_spec(
         STRIDE_WP=write_pos.stride(0),
         STRIDE_CB=cache_base.stride(0),
         STRIDE_FL=is_flush.stride(0),
+        MARGIN_MULT=1 if immediate_fold else 2,
     )
 
 
@@ -1558,6 +1567,7 @@ def commit_gdn_replayssm_after_verify(
         max_spec_len=max_spec_len,
         fold_every_commit=fold_every_commit,
         null_block_id=null_block_id,
+        immediate_fold=True,
     )
     # Capacity rows fold all layers in one launch; track rows snapshot the
     # exact crossing state without disturbing the active circular history.

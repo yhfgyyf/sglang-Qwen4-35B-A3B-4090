@@ -34,7 +34,10 @@ def get_p5_hc_ext():
 
 # SM89-P6-EXT
 def get_p6_ext():
-    return _load_ext("p6_dec", "sm89_qwen4_p6_decode", "build_p6_dec/sm89_qwen4_p6_decode.so")
+    mod = _load_ext("p6_dec", "sm89_qwen4_p6_decode", "build_p6_dec/sm89_qwen4_p6_decode.so")
+    if mod is not None and hasattr(mod, "init_decode_tc_scratch") and not torch.cuda.is_current_stream_capturing():
+        mod.init_decode_tc_scratch()
+    return mod
 
 
 # SM89-P7-EXT
@@ -51,7 +54,7 @@ def get_p8_gdn_ext():
     return _load_ext("p8_gdn", "sm89_qwen4_p8_gdn", "build_p8_gdn/sm89_qwen4_p8_gdn.so")
 
 
-# SM89-FP8-P0P3-EXT (v2.1.0 P0-P3 Hardware-Audit Optimized Extensions)
+# SM89-FP8-P0P3-EXT (P0-P5 Hardware-Audit Optimized Extensions)
 def _load_p0p3_ext(key: str):
     mod = load_sm89_ext(key)
     if (
@@ -60,11 +63,11 @@ def _load_p0p3_ext(key: str):
         and not torch.cuda.is_current_stream_capturing()
     ):
         _load_p0p3_ext._preloaded = True
-        for _k in ("fp8_moe_pf", "bf16_lt_v2", "p2_final", "p2_tc", "replayssm"):
+        for _k in ("fp8_moe_pf", "bf16_lt_v2", "p2_final", "p2_tc", "replayssm", "fast_logits", "p6_dec"):
             try:
                 load_sm89_ext(_k)
             except Exception as _exc:
-                logger.warning("[SM89-P0P3] Preload %s failed: %s", _k, _exc)
+                logger.warning("[SM89-P0P5] Preload %s failed: %s", _k, _exc)
     return mod
 
 
@@ -86,6 +89,10 @@ def get_p2_tc_ext():
 
 def get_replayssm_ext():
     return _load_p0p3_ext("replayssm")
+
+
+def get_fast_logits_ext():
+    return _load_p0p3_ext("fast_logits")
 
 
 @torch.no_grad()

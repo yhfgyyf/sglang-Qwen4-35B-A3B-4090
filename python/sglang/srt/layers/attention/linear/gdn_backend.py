@@ -1,3 +1,4 @@
+import os
 import time
 from typing import Optional, Tuple, Union
 
@@ -1595,20 +1596,61 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         actual_seq_len = mixed_qkv.shape[0]
         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
+        _use_fused_norm_split = (
+            (not is_target_verify)
+            and isinstance(self.kernel_dispatcher.extend_kernel, TritonGDNKernel)
+            and os.environ.get("SGLANG_QWEN4_SM89_GDN_FUSED_NORM_SPLIT", "1") == "1"
+            and (is_cuda() or is_hip() or is_xpu())
+            and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
+            and not self._use_strided_target_verify_qkv
+        )
+        _prefill_qk_normalized = False
+        _prefill_fused_gates = None
         if (
             (is_cuda() or is_hip() or is_xpu())
             and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
             and not self._use_strided_target_verify_qkv
         ):
-            query, key, value = fused_qkv_split_gdn_prefill(
-                mixed_qkv,
-                layer.num_q_heads,
-                layer.num_k_heads,
-                layer.num_v_heads,
-                layer.head_q_dim,
-                layer.head_k_dim,
-                layer.head_v_dim,
-            )
+            if (
+                _use_fused_norm_split
+                and (not self.kernel_dispatcher.extend_kernel.defers_prefill_gates)
+                and a is not None
+                and b is not None
+                and a.ndim == 2
+                and b.shape == a.shape
+                and a.shape[0] == actual_seq_len
+                and a.shape[1] == layer.num_v_heads
+                and mixed_qkv.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            ):
+                query, key, value, _fg, _fbeta = fused_qkv_gating_gdn_prefill(
+                    mixed_qkv,
+                    layer.num_q_heads,
+                    layer.num_k_heads,
+                    layer.num_v_heads,
+                    layer.head_q_dim,
+                    layer.head_k_dim,
+                    layer.head_v_dim,
+                    A_log=layer.A_log,
+                    a=a,
+                    b=b,
+                    dt_bias=layer.dt_bias,
+                    token_indices=None,
+                    normalize_qk=True,
+                )
+                _prefill_qk_normalized = True
+                _prefill_fused_gates = (_fg, _fbeta)
+            else:
+                query, key, value = fused_qkv_split_gdn_prefill(
+                    mixed_qkv,
+                    layer.num_q_heads,
+                    layer.num_k_heads,
+                    layer.num_v_heads,
+                    layer.head_q_dim,
+                    layer.head_k_dim,
+                    layer.head_v_dim,
+                    normalize_qk=_use_fused_norm_split,
+                )
+                _prefill_qk_normalized = _use_fused_norm_split
         else:
             query, key, value = torch.split(
                 mixed_qkv,
@@ -1682,6 +1724,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
         else:
             if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
                 g = beta = None
+            elif _prefill_fused_gates is not None:
+                g, beta = _prefill_fused_gates
             else:
                 g, beta = self._prefill_gates(layer, a, b)
             h_track_buf = None
@@ -1732,6 +1776,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     if h_track_buf is not None
                     else None
                 ),
+                use_qk_l2norm_in_kernel=not _prefill_qk_normalized,
             )
 
             if is_npu() and last_recurrent_state is not None:

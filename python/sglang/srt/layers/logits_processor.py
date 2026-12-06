@@ -1292,6 +1292,24 @@ class LogitsProcessor(nn.Module):
                 "dp_logits_scatter_returned", logits_shape=tuple(logits.shape)
             )
 
+        # SM89-P1: Defer BF16->FP32 cast + softcap on TP=1 target verify so greedy
+        # accept runs 1-pass BF16 softcap-argmax (~4-5x faster) while sampling/logprob
+        # materializes exact FP32 softcap in finish_deferred_gather().
+        if (
+            os.environ.get("SGLANG_QWEN4_SM89_FAST_LOGITS", "1") != "0"
+            and self.defer_verify_gather
+            and not self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and logits_metadata.forward_mode.is_target_verify()
+            and logits.is_cuda
+            and logits.dtype == torch.bfloat16
+            and logits.dim() == 2
+            and logits.shape[0] <= 512
+        ):
+            if logits.shape[-1] > self.vocab_size:
+                logits = logits[:, : self.vocab_size]
+            return logits
+
         fuse_cast_softcap = (
             self.final_logit_softcapping
             and logits.is_cuda
@@ -1360,9 +1378,31 @@ class LogitsProcessor(nn.Module):
         )
 
     def is_deferred_shard(self, logits: torch.Tensor) -> bool:
-        return self.defer_verify_gather and logits.shape[-1] < self.vocab_size
+        if self.defer_verify_gather and logits.shape[-1] < self.vocab_size:
+            return True
+        if (
+            os.environ.get("SGLANG_QWEN4_SM89_FAST_LOGITS", "1") != "0"
+            and self.defer_verify_gather
+            and not self.do_tensor_parallel_all_gather
+            and logits.is_cuda
+            and logits.dtype == torch.bfloat16
+            and logits.dim() == 2
+        ):
+            return True
+        return False
 
     def finish_deferred_gather(self, logits: torch.Tensor) -> torch.Tensor:
+        if (
+            not self.do_tensor_parallel_all_gather
+            and logits.is_cuda
+            and logits.dtype == torch.bfloat16
+        ):
+            if logits.shape[-1] > self.vocab_size:
+                logits = logits[:, : self.vocab_size]
+            if self.final_logit_softcapping:
+                out = torch.empty_like(logits, dtype=torch.float32)
+                return softcap_to_float32_logits(logits, self.final_logit_softcapping, out)
+            return logits.float()
         if self.final_logit_softcapping:
             return self._gather_softcap_fused(logits, None, use_buffer=False)
         # The undeferred gather; its symmetric buffer is sized by the first eager
@@ -1370,6 +1410,20 @@ class LogitsProcessor(nn.Module):
         return self._logits_gatherer(logits)[:, : self.vocab_size].float()
 
     def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
+        if (
+            not self.do_tensor_parallel_all_gather
+            and logits.is_cuda
+            and logits.dtype == torch.bfloat16
+            and logits.dim() == 2
+            and logits.shape[0] <= 512
+        ):
+            from sglang.srt.layers.sm89_qwen4_p5_helpers import get_fast_logits_ext
+            _fl = get_fast_logits_ext()
+            if _fl is not None:
+                if not getattr(LogitsProcessor, "_sm89_fl_logged", False):
+                    LogitsProcessor._sm89_fl_logged = True
+                    logger.info("[SM89-P1] Fast BF16 Softcap-ArgMax active! shape=%s softcap=%s", tuple(logits.shape), self.final_logit_softcapping)
+                return _fl.bf16_softcap_argmax(logits, float(self.final_logit_softcapping or 0.0))
         """Full-logits ``argmax`` from a target-verify vocab shard; ties resolve to
         the lowest vocab index, as ``torch.argmax`` over the gathered row does."""
         group = get_parallel().tp_group
@@ -1501,10 +1555,31 @@ class LogitsProcessor(nn.Module):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
+                _lt2_lmh = None
+                if (
+                    os.environ.get("SGLANG_QWEN4_SM89_BF16_LT_V2", "0") == "1"
+                    and os.environ.get("SGLANG_QWEN4_SM89_LT_LM_HEAD", "1") == "1"
+                    and lhs.is_cuda
+                    and lhs.dtype == torch.bfloat16
+                    and lm_head.weight.dtype == torch.bfloat16
+                    and lhs.dim() == 2
+                    and 64 < lhs.shape[0] <= 512
+                    and lm_head.weight.shape[0] >= 100000
+                    and lm_head.weight.shape[1] == 2048
+                    and lm_head.weight.is_contiguous()
+                ):
+                    from sglang.srt.layers.sm89_qwen4_p5_helpers import get_bf16_lt_v2_ext
+                    _lt2_lmh = get_bf16_lt_v2_ext()
                 if out is not None and out.dtype == lm_head.weight.dtype:
-                    logits = torch.matmul(lhs, lm_head.weight.T, out=out)
+                    if _lt2_lmh is not None and hasattr(_lt2_lmh, "bf16_lt_linear_v2_out"):
+                        logits = _lt2_lmh.bf16_lt_linear_v2_out(lhs, lm_head.weight, out)
+                    else:
+                        logits = torch.matmul(lhs, lm_head.weight.T, out=out)
                 else:
-                    logits = torch.matmul(lhs, lm_head.weight.T)
+                    if _lt2_lmh is not None:
+                        logits = _lt2_lmh.bf16_lt_linear_v2(lhs, lm_head.weight)
+                    else:
+                        logits = torch.matmul(lhs, lm_head.weight.T)
         else:
             # GGUF models
             # TODO: use weight_packed_linear for GGUF models
