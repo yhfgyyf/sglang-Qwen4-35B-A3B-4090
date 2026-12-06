@@ -2,6 +2,7 @@ from functools import lru_cache
 from typing import Optional
 
 import msgspec
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -437,11 +438,29 @@ class GatedResidual(nn.Module):
                 mixed_input = get_p5_hc_ext().hc_mix_up_fuse_fp8_prefill(
                     _h, self._sm89_w_up_fp8, self._sm89_ws_up, _xn
                 )
+        # SM89-HC-DEC-V6: 256-CTA single-launch persistent Swap-AB TC for M<=16 (1.09-3.08x!)
+        elif (
+            os.environ.get("SGLANG_QWEN4_SM89_HC_DEC_V6", "0") == "1"
+            and self.hc_count == 4
+            and self.hidden_size == 2048
+            and self.config.hc_lowrank == 256
+            and 0 < hyper_input_normed.shape[0] <= 16
+            and hyper_input_normed.is_cuda
+            and hyper_input_normed.dtype == torch.bfloat16
+            and self.input_mix_weight_down.weight.dtype == torch.bfloat16
+            and self.input_mix_weight_up.weight.dtype == torch.bfloat16
+            and (p2f_ext := __import__("sglang.srt.layers.sm89_qwen4_p5_helpers", fromlist=["get_p2_final_ext"]).get_p2_final_ext()) is not None
+        ):
+            mixed_input = p2f_ext.hc_mix_tc_v6(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+            )
         elif (
             self.hc_count == 4
             and self.hidden_size == 2048
             and self.config.hc_lowrank == 256
-            and hyper_input_normed.shape[0] >= 128
+            and hyper_input_normed.shape[0] >= int(os.environ.get("SGLANG_QWEN4_SM89_HC_MIN_M", "128"))
             and hyper_input_normed.is_cuda
             and hyper_input_normed.dtype == torch.bfloat16
             and self.input_mix_weight_down.weight.dtype == torch.bfloat16
@@ -454,11 +473,14 @@ class GatedResidual(nn.Module):
                 and hasattr(sm89_ext, "sm89_hc_mix_up_fuse")
                 and _os.environ.get("SGLANG_QWEN4_SM89_BF16_LT", "0") == "1"
             ):
-                from sglang.srt.layers.sm89_qwen4_p5_helpers import get_p8_bf16_ext
-                _p8b = get_p8_bf16_ext()
-                if _p8b is not None:
-                    _h = _p8b.bf16_lt_linear(
-                        hyper_input_normed, self.input_mix_weight_down.weight
+                from sglang.srt.layers.sm89_qwen4_p5_helpers import get_bf16_lt_v2_ext, get_p8_bf16_ext
+                _lt2 = get_bf16_lt_v2_ext() if _os.environ.get("SGLANG_QWEN4_SM89_BF16_LT_V2", "0") == "1" else None
+                _p8b = get_p8_bf16_ext() if _lt2 is None else None
+                if _lt2 is not None or _p8b is not None:
+                    _h = (
+                        _lt2.bf16_lt_linear_v2(hyper_input_normed, self.input_mix_weight_down.weight)
+                        if _lt2 is not None
+                        else _p8b.bf16_lt_linear(hyper_input_normed, self.input_mix_weight_down.weight)
                     )
                     mixed_input = sm89_ext.sm89_hc_mix_up_fuse(
                         _h, self.input_mix_weight_up.weight, hyper_input_normed

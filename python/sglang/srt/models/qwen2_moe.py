@@ -246,6 +246,18 @@ class Qwen2MoeMLP(nn.Module):
             and self.gate_up_proj.weight.shape[1] % 128 == 0
             and isinstance(self.act_fn, SiluAndMul)
         ):
+            # SM89-P2-GATEUP-64 (64-CTA packed Gate+Up m16n8k16, 0 spill)
+            if (
+                os.environ.get("SGLANG_QWEN4_SM89_GATEUP_64", "0") == "1"
+                and self.gate_up_proj.weight.shape == (1024, 2048)
+            ):
+                from sglang.srt.layers.sm89_qwen4_p5_helpers import get_p2_tc_ext
+                _p2t = get_p2_tc_ext()
+                if _p2t is not None and hasattr(_p2t, "gate_up_silu_64cta"):
+                    _xc = x if x.is_contiguous() else x.contiguous()
+                    x = _p2t.gate_up_silu_64cta(_xc, self.gate_up_proj.weight)
+                    x, _ = self.down_proj(x)
+                    return x
             from sglang.srt.layers.sm89_qwen4_p5_helpers import get_p6_ext
             _p6 = get_p6_ext()
             if _p6 is not None and hasattr(_p6, "bf16_decode_tc_gate_up_silu"):

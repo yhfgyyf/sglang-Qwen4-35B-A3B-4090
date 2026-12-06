@@ -32,6 +32,13 @@ DEFAULT_SM89_SHARED_ENV: dict[str, str] = {
     # FlashInfer SM89 GDN (FI-SM89-Opt) with FlashQLA v3 fallback
     "SGLANG_QWEN4_SM89_FI_GDN": "1",
     "SGLANG_QWEN4_SM89_FLASHQLA_GDN": "1",
+    # v2.1.0 Shared P0-P3 Hardware-Audit Kernels (BF16 cuBLASLt v2 + HC Mix v6/M>=17 + GateUp 64CTA + ReplaySSM v6)
+    "SGLANG_QWEN4_SM89_BF16_LT_V2": "1",
+    "SGLANG_QWEN4_SM89_HC_DEC_V6": "1",
+    "SGLANG_QWEN4_SM89_HC_MIN_M": "17",
+    "SGLANG_QWEN4_SM89_GATEUP_64": "1",
+    "SGLANG_QWEN4_SM89_REPLAYSSM": "1",
+    "SGLANG_QWEN4_SM89_REPLAYSSM_MAX_B": "16",
     # Safe DFlash2 CUDA Graph flags
     "SGLANG_OPT_DFLASH_AUX_GRAPH": "0",
     "SGLANG_OPT_DFLASH_COMMIT_METADATA": "0",
@@ -45,6 +52,10 @@ DEFAULT_SM89_ENV: dict[str, str] = {
     **DEFAULT_SM89_SHARED_ENV,
     "SGLANG_QWEN4_SM89_MOE": "1",
     "SGLANG_QWEN4_SM89_MOE_V5": "1",
+    "SGLANG_QWEN4_SM89_FP8_MOE_PF": "1",
+    "SGLANG_QWEN4_SM89_FP8_MOE_PF_MIN_M": "80",
+    "SGLANG_QWEN4_SM89_FP8_MOE_PF_EPI": "1",
+    "SGLANG_QWEN4_SM89_MOE_8TOK": "1",
     "SGLANG_QWEN4_SM89_NVFP4_MOE": "0",
     "SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT": "1",
 }
@@ -73,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="sglang-qwen4-4090",
         description=(
             "Launch Qwen4-35B-A3B (NVFP4 or FP8, auto-detected) on single RTX 4090 48GB "
-            "with 12 SM89 CUDA extensions, FI-SM89-Opt FlashInfer SM89 GDN, ReplaySSM, "
+            "with 17 SM89 CUDA extensions, FI-SM89-Opt FlashInfer SM89 GDN, ReplaySSM, "
             "DFlash2-FP8, and NVFP4 Radix Prefix Cache / Memory HiCache."
         ),
     )
@@ -167,12 +178,18 @@ def main(argv: list[str] | None = None) -> int:
     if is_nvfp4:
         env.setdefault("SGLANG_QWEN4_SM89_MOE", "0")
         env.setdefault("SGLANG_QWEN4_SM89_MOE_V5", "0")
+        env.setdefault("SGLANG_QWEN4_SM89_FP8_MOE_PF", "0")
+        env.setdefault("SGLANG_QWEN4_SM89_MOE_8TOK", "0")
         env.setdefault("SGLANG_QWEN4_SM89_NVFP4_MOE", "1")
         env.setdefault("SGLANG_QWEN4_SM89_NVFP4_MOE_SPLIT", "4")
         env.setdefault("SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT", "0")
     else:
         env.setdefault("SGLANG_QWEN4_SM89_MOE", "1")
         env.setdefault("SGLANG_QWEN4_SM89_MOE_V5", "1")
+        env.setdefault("SGLANG_QWEN4_SM89_FP8_MOE_PF", "1")
+        env.setdefault("SGLANG_QWEN4_SM89_FP8_MOE_PF_MIN_M", "80")
+        env.setdefault("SGLANG_QWEN4_SM89_FP8_MOE_PF_EPI", "1")
+        env.setdefault("SGLANG_QWEN4_SM89_MOE_8TOK", "1")
         env.setdefault("SGLANG_QWEN4_SM89_NVFP4_MOE", "0")
         env.setdefault("SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT", "1")
 

@@ -39,10 +39,16 @@ EXTENSION_SPECS: Dict[str, tuple[str, str, Optional[str]]] = {
     "p8_bf16": ("sm89_qwen4_p8_bf16", "sm89_qwen4_p8_bf16.cu", None),
     "p8_gdn": ("sm89_qwen4_p8_gdn", "sm89_qwen4_p8_gdn.cu", None),
     "nvfp4_moe": ("sm89_qwen4_nvfp4_moe", "sm89_qwen4_nvfp4_moe.cu", "SGLANG_QWEN4_SM89_NVFP4_MOE_SO"),
+    "fp8_moe_pf": ("sm89_qwen4_fp8_moe_pf_final", "sm89_qwen4_fp8_moe_pf_final.cu", "SGLANG_QWEN4_SM89_FP8_MOE_PF_SO"),
+    "bf16_lt_v2": ("sm89_bf16_lt_v2", "sm89_bf16_lt_v2.cu", "SGLANG_QWEN4_SM89_BF16_LT_V2_SO"),
+    "p2_final": ("sm89_qwen4_p2_final", "sm89_qwen4_p2_final.cu", "SGLANG_QWEN4_SM89_P2_FINAL_SO"),
+    "p2_tc": ("sm89_qwen4_fp8_p2_tc", "sm89_qwen4_fp8_p2_tc.cu", "SGLANG_QWEN4_SM89_P2_TC_SO"),
+    "replayssm": ("sm89_qwen4_replayssm", "sm89_qwen4_replayssm.cu", "SGLANG_QWEN4_SM89_REPLAYSSM_SO"),
 }
 
 _EXTRA_LDFLAGS: Dict[str, list[str]] = {
     "p8_bf16": ["-lcublasLt"],
+    "bf16_lt_v2": ["-lcublasLt", "-lcublas"],
 }
 
 _EXT_CACHE: Dict[str, object] = {}
@@ -96,6 +102,8 @@ def build_sm89_ext(key: str, *, into_pkg_lib: bool = False, verbose: bool = Fals
             "-O3",
             "--use_fast_math",
             "-gencode=arch=compute_89,code=sm_89",
+            "--expt-relaxed-constexpr",
+            "-std=c++20",
         ],
         extra_cflags=["-O3"],
         extra_ldflags=_EXTRA_LDFLAGS.get(key, []),
@@ -111,7 +119,7 @@ def build_sm89_ext(key: str, *, into_pkg_lib: bool = False, verbose: bool = Fals
     return so_path
 
 
-def load_sm89_ext(key: str, *, allow_jit: bool = True):
+def load_sm89_ext(key: str, *, allow_jit: bool = True, init_scratch: bool = True):
     """Load an SM89 CUDA extension by logical key, with transparent ABI-safe JIT fallback."""
     if key in _EXT_CACHE:
         return _EXT_CACHE[key]
@@ -142,6 +150,8 @@ def load_sm89_ext(key: str, *, allow_jit: bool = True):
         if cand.is_file():
             try:
                 mod = _load_so_file(mod_name, cand)
+                if init_scratch and hasattr(mod, "init_scratch") and not torch.cuda.is_current_stream_capturing():
+                    mod.init_scratch()
                 _EXT_CACHE[key] = mod
                 return mod
             except OSError as exc:
@@ -156,6 +166,8 @@ def load_sm89_ext(key: str, *, allow_jit: bool = True):
             logger.info("[SM89-Qwen4] JIT compiling %s from %s (one-time per Torch/CUDA ABI)...", mod_name, cu_file)
             so_path = build_sm89_ext(key, into_pkg_lib=False, verbose=False)
             mod = _load_so_file(mod_name, so_path)
+            if init_scratch and hasattr(mod, "init_scratch") and not torch.cuda.is_current_stream_capturing():
+                mod.init_scratch()
             _EXT_CACHE[key] = mod
             return mod
         except Exception as exc:

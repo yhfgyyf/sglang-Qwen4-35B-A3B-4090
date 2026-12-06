@@ -305,12 +305,33 @@ def fused_experts_none_to_triton(
             hs_c = hs if hs.is_contiguous() else hs.contiguous()
             tw = topk_weights if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()) else topk_weights.to(torch.float32).contiguous()
             ti = topk_ids if (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()) else topk_ids.to(torch.int32).contiguous()
+            # SM89-P2-MOE-8TOK (0-spill single-pass W1 for skewed B=1 M=2..8, 1.25x!)
+            _p2f = None
+            if (
+                os.environ.get("SGLANG_QWEN4_SM89_MOE_8TOK", "0") == "1"
+                and 2 <= hs_c.shape[0] <= 8
+                and quant_info.w13_weight.shape == (256, 1024, 2048)
+                and quant_info.w2_weight.shape == (256, 2048, 512)
+                and ti.shape[1] == 8
+            ):
+                from sglang.srt.layers.sm89_qwen4_p5_helpers import get_p2_final_ext
+                _p2f = get_p2_final_ext()
             # SM89-P5-MOE-V5
             _p5 = None
-            if os.environ.get("SGLANG_QWEN4_SM89_MOE_V5", "0") == "1":
+            if _p2f is None and os.environ.get("SGLANG_QWEN4_SM89_MOE_V5", "0") == "1":
                 from sglang.srt.layers.sm89_qwen4_p5_helpers import get_p5_ext
                 _p5 = get_p5_ext()
-            if _p5 is not None:
+            if _p2f is not None:
+                out_sm89 = _p2f.moe_decode_v5_8tok(
+                    hs_c,
+                    quant_info.w13_weight,
+                    quant_info.w13_scale,
+                    quant_info.w2_weight,
+                    quant_info.w2_scale,
+                    tw,
+                    ti,
+                )
+            elif _p5 is not None:
                 out_sm89 = _p5.moe_decode_v5(
                     hs_c,
                     quant_info.w13_weight,
@@ -337,6 +358,80 @@ def fused_experts_none_to_triton(
             else:
                 output = out_sm89
             return StandardCombineInput(hidden_states=output)
+
+        # SM89-P0-FP8-MOE-PF (0-spill mma.m16n8k32.e4m3 BK=128 fused SiLU+FP8-quant!)
+        if (
+            os.environ.get("SGLANG_QWEN4_SM89_FP8_MOE_PF", "0") == "1"
+            and dispatch_output.hidden_states.is_cuda
+            and dispatch_output.hidden_states.dtype == torch.bfloat16
+            and dispatch_output.hidden_states.dim() == 2
+            and dispatch_output.hidden_states.shape[0]
+            >= int(os.environ.get("SGLANG_QWEN4_SM89_FP8_MOE_PF_MIN_M", "80"))
+            and quant_info.use_fp8_w8a8
+            and not quant_info.use_mxfp8
+            and quant_info.b13 is None
+            and quant_info.b2 is None
+            and not quant_info.per_channel_quant
+            and not quant_info.fuse_swiglu_interleaved
+            and quant_info.block_shape == [128, 128]
+            and (quant_info.w2_block_shape is None or quant_info.w2_block_shape == [128, 128])
+            and runner_config.activation == "silu"
+            and runner_config.is_gated
+            and not runner_config.no_combine
+            and not runner_config.apply_router_weight_on_input
+            and runner_config.routed_scaling_factor is None
+            and runner_config.gemm1_alpha is None
+            and runner_config.swiglu_limit is None
+            and quant_info.w13_weight.shape == (256, 1024, 2048)
+            and quant_info.w2_weight.shape == (256, 2048, 512)
+            and quant_info.w13_weight.is_contiguous()
+            and quant_info.w2_weight.is_contiguous()
+            and quant_info.w13_scale is not None
+            and quant_info.w2_scale is not None
+            and quant_info.w13_scale.is_contiguous()
+            and quant_info.w2_scale.is_contiguous()
+            and topk_ids.shape[1] == 8
+        ):
+            from sglang.srt.layers.sm89_qwen4_p5_helpers import get_fp8_moe_pf_ext
+            _pf = get_fp8_moe_pf_ext()
+            if _pf is not None:
+                hs = dispatch_output.hidden_states
+                _m = hs.shape[0]
+                hs_c = hs if hs.is_contiguous() else hs.contiguous()
+                tw = topk_weights if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()) else topk_weights.to(torch.float32).contiguous()
+                ti = topk_ids if (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()) else topk_ids.to(torch.int32).contiguous()
+                _pa1q, _pa1s = None, None
+                if (
+                    a1_q is not None
+                    and a1_scale is not None
+                    and a1_q.shape == (_m, 2048)
+                    and a1_q.dtype == torch.float8_e4m3fn
+                    and a1_q.is_contiguous()
+                    and a1_scale.shape == (_m, 16)
+                    and a1_scale.dtype == torch.float32
+                    and a1_scale.is_contiguous()
+                ):
+                    _pa1q, _pa1s = a1_q, a1_scale
+                _epi_mode = int(os.environ.get("SGLANG_QWEN4_SM89_FP8_MOE_PF_EPI", "1"))
+                out_pf = _pf.moe_prefill_fp8_v5(
+                    hs_c,
+                    quant_info.w13_weight,
+                    quant_info.w13_scale,
+                    quant_info.w2_weight,
+                    quant_info.w2_scale,
+                    tw,
+                    ti,
+                    _pa1q,
+                    _pa1s,
+                    _epi_mode,
+                    0,
+                )
+                if runner_config.inplace:
+                    hs.copy_(out_pf)
+                    output = hs
+                else:
+                    output = out_pf
+                return StandardCombineInput(hidden_states=output)
 
         output = fused_experts(
             hidden_states=dispatch_output.hidden_states,

@@ -1096,6 +1096,57 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        # SM89-BF16-LT-V2: Exhaustive real-data cuBLASLt BF16 across M=8..8192
+        # (Eliminates splitKreduce on M=16..80 -> 860-940 GB/s; adds Prefill wins on Router/Idx_qk/ShExp_dn/HC_down!)
+        if (
+            os.environ.get("SGLANG_QWEN4_SM89_BF16_LT_V2", "0") == "1"
+            and bias is None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and type(layer.weight.data) is torch.Tensor
+            and layer.weight.dtype == torch.bfloat16
+            and layer.weight.dim() == 2
+            and layer.weight.is_contiguous()
+        ):
+            _m, _n, _k = x.shape[0], layer.weight.shape[0], layer.weight.shape[1]
+            _use_lt_v2 = False
+            if _m <= 8:
+                _use_lt_v2 = (_n == 12288 and _k == 2048)
+            elif _m <= 128:
+                _use_lt_v2 = (
+                    (_n == 12288 and _k == 2048)
+                    or (_n == 9216 and _k == 2048)
+                    or (_n == 2048 and _k == 4096)
+                    or (_n == 2048 and _k == 512)
+                    or (_n == 6144 and _k == 2048)
+                    or (_n == 4096 and _k == 2048)
+                    or (_n == 2048 and _k == 2048)
+                )
+            elif _m <= 512:
+                _use_lt_v2 = (
+                    (_n == 12288 and _k == 2048)
+                    or (_n == 9216 and _k == 2048)
+                    or (_n == 2048 and _k == 4096)
+                    or (_n == 1024 and _k == 2048)
+                    or (_n == 2048 and _k == 512)
+                )
+            else:
+                _use_lt_v2 = (
+                    (_n == 256 and _k == 8192)
+                    or (_n == 640 and _k == 2048)
+                    or (_n == 256 and _k == 2048)
+                    or (_n == 2048 and _k == 512)
+                    or (_n >= 512 and _n % 64 == 0 and _k % 64 == 0 and ((_n + 255) // 256) * ((_m + 127) // 128) >= 72)
+                )
+            if _use_lt_v2:
+                from sglang.srt.layers.sm89_qwen4_p5_helpers import get_bf16_lt_v2_ext
+                _lt2 = get_bf16_lt_v2_ext()
+                if _lt2 is not None:
+                    if not getattr(UnquantizedLinearMethod, "_sm89_lt_v2_logged", False):
+                        UnquantizedLinearMethod._sm89_lt_v2_logged = True
+                        logger.info("[SM89-LT-V2] Exhaustive cuBLASLt BF16 v2 active! x=%s w=%s", tuple(x.shape), tuple(layer.weight.shape))
+                    return _lt2.bf16_lt_linear_v2(x, layer.weight)
         # SM89-P6-BF16-DECODE-TC & GEMV:
         #   - 4-stage pipelined Swap-AB BF16 Tensor Core for M<=8, N in [128..16384], K%128==0
         #     (hits 650-940 GB/s = 1.04x-1.96x faster than cuBLAS on 40x o_proj/SharedExpert/DFlash!)

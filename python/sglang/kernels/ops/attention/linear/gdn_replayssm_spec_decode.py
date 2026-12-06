@@ -1010,6 +1010,58 @@ def _launch_gdn_spec(
     rawk_buf = rawk_cache if rawk_cache is not None else k_cache
     beta_buf = beta_cache if beta_cache is not None else g_cache
 
+    # SM89-P3-REPLAYSSM-V6: 0-spill 5-CTA/SM all-TC CUDA ReplaySSM (B=1: 2.55x, B=10: 1.25-1.46x!)
+    import os as _os
+    if (
+        _os.environ.get("SGLANG_QWEN4_SM89_REPLAYSSM", "0") == "1"
+        and 0 < B <= int(_os.environ.get("SGLANG_QWEN4_SM89_REPLAYSSM_MAX_B", "16"))
+        and K == 128
+        and V == 128
+        and max_spec_len <= 8
+        and max_cache_len <= 32
+        and checkpoint_state.dtype == torch.bfloat16
+        and q.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+        and v.dtype == torch.bfloat16
+        and out.dtype == torch.bfloat16
+        and d_cache.dtype == torch.bfloat16
+        and k_cache.dtype == torch.bfloat16
+        and rawv_buf.dtype == torch.bfloat16
+        and rawk_buf.dtype == torch.bfloat16
+        and g_cache.dtype == torch.float32
+        and beta_buf.dtype == torch.float32
+        and A_log.dtype in (torch.float32, torch.bfloat16)
+        and dt_bias.dtype in (torch.float32, torch.bfloat16)
+        and write_pos.dtype == torch.int32
+        and cache_base.dtype == torch.int32
+        and is_flush.dtype == torch.int8
+        and q.stride(1) == K and q.stride(2) == 1
+        and k.stride(1) == K and k.stride(2) == 1
+        and v.stride(1) == V and v.stride(2) == 1
+        and out.stride(1) == V and out.stride(2) == 1
+        and a.stride(1) == 1 and b.stride(1) == 1
+        and checkpoint_state.stride(1) == V * K and checkpoint_state.stride(2) == K and checkpoint_state.stride(3) == 1
+        and d_cache.stride(1) == max_cache_len * V and d_cache.stride(2) == V and d_cache.stride(3) == 1
+        and k_cache.stride(1) == max_cache_len * K and k_cache.stride(2) == K and k_cache.stride(3) == 1
+        and g_cache.stride(1) == max_cache_len and g_cache.stride(2) == 1
+        and rawv_buf.stride(1) == max_cache_len * V and rawv_buf.stride(2) == V and rawv_buf.stride(3) == 1
+        and rawk_buf.stride(1) == max_cache_len * K and rawk_buf.stride(2) == K and rawk_buf.stride(3) == 1
+        and beta_buf.stride(1) == max_cache_len and beta_buf.stride(2) == 1
+    ):
+        from sglang.srt.layers.sm89_qwen4_p5_helpers import get_replayssm_ext
+        _rs = get_replayssm_ext()
+        if _rs is not None:
+            _rs.gdn_replayssm_spec_circular_bf16(
+                q, k, v, a, b, A_log, dt_bias, out, checkpoint_state,
+                d_cache, k_cache, g_cache, rawv_buf, rawk_buf, beta_buf,
+                query_start_loc, ssm_state_indices, replay_indices,
+                write_pos, cache_base, is_flush,
+                float(scale), int(max_cache_len),
+                bool(use_qk_l2norm_in_kernel), bool(is_flush_kernel),
+                bool(store_exact_raw), bool(store_residual), int(null_block_id), 0,
+            )
+            return
+
     grid = (triton.cdiv(V, BV), B, HV)
     gdn_replayssm_spec_circular_kernel[grid](
         q,

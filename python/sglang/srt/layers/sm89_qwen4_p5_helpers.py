@@ -51,6 +51,43 @@ def get_p8_gdn_ext():
     return _load_ext("p8_gdn", "sm89_qwen4_p8_gdn", "build_p8_gdn/sm89_qwen4_p8_gdn.so")
 
 
+# SM89-FP8-P0P3-EXT (v2.1.0 P0-P3 Hardware-Audit Optimized Extensions)
+def _load_p0p3_ext(key: str):
+    mod = load_sm89_ext(key)
+    if (
+        not getattr(_load_p0p3_ext, "_preloaded", False)
+        and torch.cuda.is_available()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        _load_p0p3_ext._preloaded = True
+        for _k in ("fp8_moe_pf", "bf16_lt_v2", "p2_final", "p2_tc", "replayssm"):
+            try:
+                load_sm89_ext(_k)
+            except Exception as _exc:
+                logger.warning("[SM89-P0P3] Preload %s failed: %s", _k, _exc)
+    return mod
+
+
+def get_fp8_moe_pf_ext():
+    return _load_p0p3_ext("fp8_moe_pf")
+
+
+def get_bf16_lt_v2_ext():
+    return _load_p0p3_ext("bf16_lt_v2")
+
+
+def get_p2_final_ext():
+    return _load_p0p3_ext("p2_final")
+
+
+def get_p2_tc_ext():
+    return _load_p0p3_ext("p2_tc")
+
+
+def get_replayssm_ext():
+    return _load_p0p3_ext("replayssm")
+
+
 @torch.no_grad()
 def quantize_per_channel_mse_fp8(
     weight: torch.Tensor,
