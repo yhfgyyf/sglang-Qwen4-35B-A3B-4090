@@ -2391,9 +2391,23 @@ _SM89_NVFP4_MOE_EXT = None
 def _get_sm89_nvfp4_moe_ext():
     global _SM89_NVFP4_MOE_EXT
     if _SM89_NVFP4_MOE_EXT is None:
-        from sglang.srt.layers.sm89_qwen4_ext import load_sm89_ext
+        try:
+            from sglang.srt.layers.sm89_qwen4_ext import load_sm89_ext
 
-        _SM89_NVFP4_MOE_EXT = load_sm89_ext("nvfp4_moe")
+            _SM89_NVFP4_MOE_EXT = load_sm89_ext("nvfp4_moe")
+        except ImportError:
+            import importlib.util
+
+            so_path = os.environ.get(
+                "SGLANG_QWEN4_SM89_NVFP4_MOE_SO",
+                "/home/tc/qwen4_nvfp4_20261205/build_nvfp4_moe/sm89_qwen4_nvfp4_moe.so",
+            )
+            spec = importlib.util.spec_from_file_location("sm89_qwen4_nvfp4_moe", so_path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Cannot load SM89 NVFP4 MoE extension from {so_path}")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _SM89_NVFP4_MOE_EXT = mod
     return _SM89_NVFP4_MOE_EXT
 
 
@@ -2820,6 +2834,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 layer,
                 "w2_weight_scale_2",
                 layer.w2_weight_scale_2.to(torch.float32).contiguous(),
+            )
+            layer._sm89_nvfp4_async_shared = hasattr(
+                ext, "nvfp4_moe_forward_fused_shared"
             )
             return
 
@@ -3376,7 +3393,11 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 and hasattr(ext, "nvfp4_moe_forward_fused_shared")
             ):
                 layer._sm89_pending_shared_add = None
-                _sh_out, _sh_gw = _pending_sh
+                if len(_pending_sh) == 3:
+                    _sh_out, _sh_gw, _sh_ev = _pending_sh
+                else:
+                    _sh_out, _sh_gw = _pending_sh
+                    _sh_ev = 0
                 out_sm89 = ext.nvfp4_moe_forward_fused_shared(
                     hs_c,
                     layer.w13_weight,
@@ -3390,6 +3411,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                     _sh_out,
                     _sh_gw,
                     self._sm89_m_split,
+                    _sh_ev,
                 )
             else:
                 out_sm89 = ext.nvfp4_moe_forward(

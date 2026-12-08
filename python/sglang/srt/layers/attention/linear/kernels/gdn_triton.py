@@ -340,6 +340,10 @@ class TritonGDNKernel(LinearAttnKernelBase):
                     use_qk_l2norm_in_kernel=bool(use_qk_l2norm_in_kernel),
                     inplace_update=bool(inplace_update),
                     extend_seq_lens_cpu=kwargs.get("extend_seq_lens_cpu"),
+                    fused_norm_z=kwargs.get("fused_norm_z"),
+                    fused_norm_weight=kwargs.get("fused_norm_weight"),
+                    fused_norm_eps=kwargs.get("fused_norm_eps", 1e-6),
+                    fused_norm_done=kwargs.get("fused_norm_done"),
                 )
                 return _o, None, None
 

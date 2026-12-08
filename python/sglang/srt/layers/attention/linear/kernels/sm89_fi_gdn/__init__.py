@@ -4,15 +4,28 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import logging
+import os
 from typing import Optional, Sequence, Tuple
 
 import torch
 
 from .consumer_bf16_pool import fused_forward_pool
+from .consumer_bf16_pool_fused_norm import fused_forward_pool_gated_norm
 from .precompute_gqa2 import precompute_gqa2
 from .qk_norm_sm89 import qk_l2norm_sm89
 
 logger = logging.getLogger(__name__)
+
+_SM_COUNT_CACHE: dict[str, int] = {}
+
+
+def _get_sm_count(device: torch.device) -> int:
+    key = str(device)
+    cnt = _SM_COUNT_CACHE.get(key)
+    if cnt is None:
+        cnt = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        _SM_COUNT_CACHE[key] = cnt
+    return cnt
 
 _PLAN_CACHE: OrderedDict[tuple, tuple[torch.Tensor, torch.Tensor, int, int]] = OrderedDict()
 _PLAN_CACHE_MAX = 512
@@ -157,6 +170,10 @@ def sm89_fi_gdn_prefill(
     inplace_update: bool = True,
     extend_seq_lens_cpu: Optional[Sequence[int]] = None,
     output: Optional[torch.Tensor] = None,
+    fused_norm_z: Optional[torch.Tensor] = None,
+    fused_norm_weight: Optional[torch.Tensor] = None,
+    fused_norm_eps: float = 1e-6,
+    fused_norm_done: Optional[list] = None,
 ) -> torch.Tensor:
     """Drop-in SM89 extreme-optimized FlashInfer Qwen4 GDN Chunked Prefill.
 
@@ -225,11 +242,56 @@ def sm89_fi_gdn_prefill(
         q_in, k_in = qf, kf
 
     precompute_gqa2(k_in, bf, gf, indices, a=a_buf, prefix=pref_buf, do_l2norm=fused_l2)
-    fused_forward_pool(
-        q_in, k_in, vf, a_buf, pref_buf, bf, segments, ssm_states, sidx,
-        output=out_3d, bdv=bdv, scale=scale, state_v_first=True,
-        inplace_update=inplace_update, do_l2norm=fused_l2,
+
+    # V24-5: Fused Gated RMSNorm (SiLU) via WG3 overlapped cp.async(Z) + superblock L2 reduction.
+    # Requires co-resident CTAs <= SM count (B=1 bdv=32 -> 128 CTAs; B=2 bdv=64 -> 128 CTAs).
+    _v_blocks = 128 // bdv
+    _can_fuse_norm = (
+        fused_norm_z is not None
+        and fused_norm_weight is not None
+        and fused_norm_done is not None
+        and os.environ.get("SGLANG_QWEN4_SM89_FI_GDN_FUSED_NORM", "1") == "1"
+        and nseg in (1, 2)
+        and ((nseg == 1 and T >= 2560) or (nseg == 2 and T >= 2048))
+        and _v_blocks * Hv * nseg <= _get_sm_count(q.device)
+        and not torch.cuda.is_current_stream_capturing()
+        and fused_norm_z.is_cuda
+        and fused_norm_z.dtype == qf.dtype
+        and fused_norm_z.dim() == 3
+        and fused_norm_z.shape == (T, Hv, 128)
+        and fused_norm_z.stride(2) == 1
+        and fused_norm_z.stride(1) == 128
+        and fused_norm_z.stride(0) >= Hv * 128
+        and (fused_norm_z.stride(0) % 8) == 0
+        and (fused_norm_z.data_ptr() % 16) == 0
+        and fused_norm_weight.is_cuda
+        and fused_norm_weight.is_contiguous()
+        and fused_norm_weight.shape == (128,)
+        and fused_norm_weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
     )
+    if _can_fuse_norm:
+        _sb_k = 16 if bdv == 32 else 8
+        _max_grp = Hv if nseg == 1 else (2 * Hv)
+        fused_forward_pool_gated_norm(
+            q_in, k_in, vf, a_buf, pref_buf, bf, fused_norm_z, fused_norm_weight,
+            segments, ssm_states, sidx,
+            output=out_3d,
+            bdv=bdv,
+            sb_k=_sb_k,
+            max_grp=_max_grp,
+            scale=scale,
+            eps=fused_norm_eps,
+            state_v_first=True,
+            inplace_update=inplace_update,
+            do_l2norm=fused_l2,
+        )
+        fused_norm_done[0] = True
+    else:
+        fused_forward_pool(
+            q_in, k_in, vf, a_buf, pref_buf, bf, segments, ssm_states, sidx,
+            output=out_3d, bdv=bdv, scale=scale, state_v_first=True,
+            inplace_update=inplace_update, do_l2norm=fused_l2,
+        )
     if output is not None and output[0].data_ptr() != out_3d.data_ptr():
         output[0].copy_(out_3d)
         return output
@@ -287,7 +349,31 @@ def prewarm_sm89_fi_gdn(
             q, k, v, a_buf, pref_buf, b, segments, pool, sidx,
             bdv=32, scale=128.0 ** -0.5, state_v_first=True, inplace_update=True, do_l2norm=True,
         )
+        # V24-5: Prewarm fused Gated RMSNorm variants (bdv=32 sb_k=16 for B=1; bdv=64 sb_k=8 for B=2)
+        if os.environ.get("SGLANG_QWEN4_SM89_FI_GDN_FUSED_NORM", "1") == "1":
+            sm_cnt = _get_sm_count(device)
+            nw_w = torch.ones((128,), dtype=torch.bfloat16, device=device)
+            for _lens, _bdv, _sb_k, _max_grp in [
+                ((64,), 32, 16, hv),
+                ((32, 32), 64, 8, 2 * hv),
+            ]:
+                if (128 // _bdv) * hv * len(_lens) <= sm_cnt:
+                    _Tw = sum(_lens)
+                    _qkvz_w = torch.zeros((_Tw, 12288), dtype=torch.bfloat16, device=device)
+                    _z_w = _qkvz_w[:, 8192:12288].view(_Tw, hv, 128)
+                    _sidx_w = torch.arange(len(_lens), dtype=idx_dtype, device=device)
+                    _ind_w, _seg_w, _, _ = _get_plan(_lens, device)
+                    _ab_w, _pb_w, _, _ = _get_workspace(device, torch.bfloat16, torch.float32, _Tw, hk, hv, False)
+                    for _b_dt in (torch.float32, beta_dtype) if beta_dtype != torch.float32 else (torch.float32,):
+                        _bw = torch.zeros((_Tw, hv), dtype=_b_dt, device=device)
+                        fused_forward_pool_gated_norm(
+                            q, k, v, _ab_w, _pb_w, _bw, _z_w, nw_w,
+                            _seg_w, pool, _sidx_w,
+                            bdv=_bdv, sb_k=_sb_k, max_grp=_max_grp,
+                            scale=128.0 ** -0.5, eps=1e-6,
+                            state_v_first=True, inplace_update=True, do_l2norm=False,
+                        )
         torch.cuda.synchronize()
-        logger.info("[SM89-FI-GDN] Prewarmed SM89 FlashInfer GDN kernels (V32/V64, fused+sep L2-norm, %s state)", state_dtype)
+        logger.info("[SM89-FI-GDN] Prewarmed SM89 FlashInfer GDN kernels (V32/V64 + V24-5 Fused Gated Norm, %s state)", state_dtype)
     except Exception as e:
         logger.warning("[SM89-FI-GDN] Prewarm failed (will compile lazily): %s", e)

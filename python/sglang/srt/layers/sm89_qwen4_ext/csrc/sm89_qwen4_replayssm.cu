@@ -136,20 +136,19 @@ sm89_gdn_replayssm_v8_k(
         if (is_flush_flags[replay_idx * stride_fl] != 0) return;
     }
 
-    // ULTRA-COMPACT SMEM: ~10.7 KB (BV=64) or ~8.7 KB (BV=32) — NO sH0 AT ALL!
+    // V24-7: Separate sKhist & red (only +2 KB SMEM -> still 6 CTAs/SM BV=64, 8 CTAs/SM BV=32!)
+    // Eliminates 2 redundant __syncthreads() per Phase-3 iteration (4 -> 2 barriers/iter)!
     __shared__ union {
         struct {
             __align__(128) __nv_bfloat16 sQ[MAX_S * K];      // 2,048 B
             __align__(128) __nv_bfloat16 sK_hi[MAX_S * K];   // 2,048 B
             __align__(128) __nv_bfloat16 sK_res[MAX_S * K];  // 2,048 B
-            union {
-                __align__(128) __nv_bfloat16 sKhist[8 * K];  // 2,048 B
-                struct {
-                    __align__(128) float q[4][8][9];         // 1,152 B
-                    __align__(128) float k[4][8][9];         // 1,152 B
-                } red;
-            } scr;
-        } pre; // 8,448 B
+            __align__(128) __nv_bfloat16 sKhist[8 * K];      // 2,048 B
+            struct {
+                __align__(128) float q[4][8][9];             // 1,152 B
+                __align__(128) float k[4][8][9];             // 1,152 B
+            } red;
+        } pre; // 10,496 B
         struct {
             __align__(128) float s_HQ[BV][9];                // 1,152 B or 2,304 B
             __align__(128) float s_HK[BV][9];                // 1,152 B or 2,304 B
@@ -232,6 +231,7 @@ sm89_gdn_replayssm_v8_k(
     }
 
     // Phase 1: Q/K L2 norm with EXACT K-bijection (bits [4:3] <-> [2:1]) into sQ/sK_hi/sK_res!
+    // V24-7: lane>=16 writes odd c8 first, even c8 second -> ALL 32 threads hit 32 distinct banks (0% BC_ST)!
     {
         const int k4 = lane * 4;
         const int k32 = lane >> 3;           // 0..3
@@ -240,11 +240,14 @@ sm89_gdn_replayssm_v8_k(
         const int c8_p0 = (k32 << 2) | pair_lo;
         const int c8_p1 = c8_p0 | 1;
         const int sub_off = blk8 << 1;       // 0, 2, 4, 6
+        const bool hi_half = (lane >= 16);
 #pragma unroll
         for (int pass = 0; pass < 2; ++pass) {
             int s = warp_id + pass * 4;
             int off0 = swz128_bf16(s, c8_p0) + sub_off;
             int off1 = swz128_bf16(s, c8_p1) + sub_off;
+            int offA = hi_half ? off1 : off0;
+            int offB = hi_half ? off0 : off1;
             if (s < spec_len) {
                 uint2 qr = __ldg(reinterpret_cast<const uint2*>(q + (bos + s) * stride_q_t + i_h * K + k4));
                 uint2 kr = __ldg(reinterpret_cast<const uint2*>(k + (bos + s) * stride_k_t + i_h * K + k4));
@@ -263,18 +266,18 @@ sm89_gdn_replayssm_v8_k(
                 float kp0x = k0.x*k_rn, kp0y = k0.y*k_rn, kp1x = k1.x*k_rn, kp1y = k1.y*k_rn;
                 __nv_bfloat162 khi0 = __floats2bfloat162_rn(kp0x, kp0y);
                 __nv_bfloat162 khi1 = __floats2bfloat162_rn(kp1x, kp1y);
-                *reinterpret_cast<__nv_bfloat162*>(&u.pre.sQ[off0])    = qbf0;
-                *reinterpret_cast<__nv_bfloat162*>(&u.pre.sQ[off1])    = qbf1;
-                *reinterpret_cast<__nv_bfloat162*>(&u.pre.sK_hi[off0]) = khi0;
-                *reinterpret_cast<__nv_bfloat162*>(&u.pre.sK_hi[off1]) = khi1;
+                *reinterpret_cast<__nv_bfloat162*>(&u.pre.sQ[offA])    = hi_half ? qbf1 : qbf0;
+                *reinterpret_cast<__nv_bfloat162*>(&u.pre.sQ[offB])    = hi_half ? qbf0 : qbf1;
+                *reinterpret_cast<__nv_bfloat162*>(&u.pre.sK_hi[offA]) = hi_half ? khi1 : khi0;
+                *reinterpret_cast<__nv_bfloat162*>(&u.pre.sK_hi[offB]) = hi_half ? khi0 : khi1;
 
                 __nv_bfloat162 kres0, kres1;
                 if constexpr (STORE_RESIDUAL) {
                     float2 h0f = __bfloat1622float2(khi0), h1f = __bfloat1622float2(khi1);
                     kres0 = __floats2bfloat162_rn(kp0x - h0f.x, kp0y - h0f.y);
                     kres1 = __floats2bfloat162_rn(kp1x - h1f.x, kp1y - h1f.y);
-                    *reinterpret_cast<__nv_bfloat162*>(&u.pre.sK_res[off0]) = kres0;
-                    *reinterpret_cast<__nv_bfloat162*>(&u.pre.sK_res[off1]) = kres1;
+                    *reinterpret_cast<__nv_bfloat162*>(&u.pre.sK_res[offA]) = hi_half ? kres1 : kres0;
+                    *reinterpret_cast<__nv_bfloat162*>(&u.pre.sK_res[offB]) = hi_half ? kres0 : kres1;
                 }
                 if (write_k && (b_write_pos + s < MAX_CACHE_LEN)) {
                     int phys = (b_cache_base + b_write_pos + s) & L_mask;
@@ -291,13 +294,13 @@ sm89_gdn_replayssm_v8_k(
                 }
             } else {
                 uint32_t z = 0u;
-                *reinterpret_cast<uint32_t*>(&u.pre.sQ[off0])    = z;
-                *reinterpret_cast<uint32_t*>(&u.pre.sQ[off1])    = z;
-                *reinterpret_cast<uint32_t*>(&u.pre.sK_hi[off0]) = z;
-                *reinterpret_cast<uint32_t*>(&u.pre.sK_hi[off1]) = z;
+                *reinterpret_cast<uint32_t*>(&u.pre.sQ[offA])    = z;
+                *reinterpret_cast<uint32_t*>(&u.pre.sQ[offB])    = z;
+                *reinterpret_cast<uint32_t*>(&u.pre.sK_hi[offA]) = z;
+                *reinterpret_cast<uint32_t*>(&u.pre.sK_hi[offB]) = z;
                 if constexpr (STORE_RESIDUAL) {
-                    *reinterpret_cast<uint32_t*>(&u.pre.sK_res[off0]) = z;
-                    *reinterpret_cast<uint32_t*>(&u.pre.sK_res[off1]) = z;
+                    *reinterpret_cast<uint32_t*>(&u.pre.sK_res[offA]) = z;
+                    *reinterpret_cast<uint32_t*>(&u.pre.sK_res[offB]) = z;
                 }
             }
         }
@@ -342,19 +345,19 @@ sm89_gdn_replayssm_v8_k(
                              : "+f"(dkq0), "+f"(dkq1), "+f"(dkq2), "+f"(dkq3) : "r"(ar0), "r"(ar1), "r"(ar2), "r"(ar3), "r"(bq0), "r"(bq1));
             }
         }
-        u.pre.scr.red.k[warp_id][gid][tid_g * 2 + 0] = dkk0;
-        u.pre.scr.red.k[warp_id][gid][tid_g * 2 + 1] = dkk1;
-        u.pre.scr.red.q[warp_id][gid][tid_g * 2 + 0] = dkq0;
-        u.pre.scr.red.q[warp_id][gid][tid_g * 2 + 1] = dkq1;
+        u.pre.red.k[warp_id][gid][tid_g * 2 + 0] = dkk0;
+        u.pre.red.k[warp_id][gid][tid_g * 2 + 1] = dkk1;
+        u.pre.red.q[warp_id][gid][tid_g * 2 + 0] = dkq0;
+        u.pre.red.q[warp_id][gid][tid_g * 2 + 1] = dkq1;
     }
     __syncthreads();
 
     if (tid < 64) {
         int i = tid >> 3, j = tid & 7;
-        float kk = u.pre.scr.red.k[0][i][j] + u.pre.scr.red.k[1][i][j]
-                 + u.pre.scr.red.k[2][i][j] + u.pre.scr.red.k[3][i][j];
-        float kq = u.pre.scr.red.q[0][i][j] + u.pre.scr.red.q[1][i][j]
-                 + u.pre.scr.red.q[2][i][j] + u.pre.scr.red.q[3][i][j];
+        float kk = u.pre.red.k[0][i][j] + u.pre.red.k[1][i][j]
+                 + u.pre.red.k[2][i][j] + u.pre.red.k[3][i][j];
+        float kq = u.pre.red.q[0][i][j] + u.pre.red.q[1][i][j]
+                 + u.pre.red.q[2][i][j] + u.pre.red.q[3][i][j];
         bool vld = (i < spec_len) && (j < spec_len);
         float aij = (vld && i > j) ? (s_beta[i] * expf(s_G[i] - s_G[j]) * kk) : 0.0f;
         s_A[i][j] = aij;
@@ -376,11 +379,13 @@ sm89_gdn_replayssm_v8_k(
     }
 
     // Phase 3: History scores_q & scores_k (with SAME K-bijection!)
+    // V24-7: 0% BC_ST + only 2 barriers/iter (down from 4!) since sKhist & red no longer alias!
     if constexpr (!IS_FLUSH) {
         if (has_history) {
             const int k4 = lane * 4;
             const int k32 = lane >> 3, blk8 = (lane >> 1) & 3, pair_lo = (lane & 1) * 2;
             const int c8_p0 = (k32 << 2) | pair_lo, c8_p1 = c8_p0 | 1, sub_off = blk8 << 1;
+            const bool hi_half = (lane >= 16);
             for (int c_base = 0; c_base < b_write_pos; c_base += 8) {
 #pragma unroll
                 for (int pass = 0; pass < 2; ++pass) {
@@ -392,8 +397,10 @@ sm89_gdn_replayssm_v8_k(
                         val = __ldg(reinterpret_cast<const uint2*>(
                             k_cache + replay_idx * stride_k_slot + (i_h * MAX_CACHE_LEN + phys) * K + k4));
                     }
-                    *reinterpret_cast<uint32_t*>(&u.pre.scr.sKhist[swz128_bf16(lr, c8_p0) + sub_off]) = val.x;
-                    *reinterpret_cast<uint32_t*>(&u.pre.scr.sKhist[swz128_bf16(lr, c8_p1) + sub_off]) = val.y;
+                    int off0 = swz128_bf16(lr, c8_p0) + sub_off;
+                    int off1 = swz128_bf16(lr, c8_p1) + sub_off;
+                    *reinterpret_cast<uint32_t*>(&u.pre.sKhist[hi_half ? off1 : off0]) = hi_half ? val.y : val.x;
+                    *reinterpret_cast<uint32_t*>(&u.pre.sKhist[hi_half ? off0 : off1]) = hi_half ? val.x : val.y;
                 }
                 __syncthreads();
 
@@ -405,7 +412,7 @@ sm89_gdn_replayssm_v8_k(
                     uint32_t a0, a1, a2, a3, bq0, bq1, bk0, bk1;
                     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                                  : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
-                                 : "r"(smem_u32(&u.pre.scr.sKhist[swz128_bf16(a_r_safe, kc8 + a_c8)])));
+                                 : "r"(smem_u32(&u.pre.sKhist[swz128_bf16(a_r_safe, kc8 + a_c8)])));
                     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
                                  : "=r"(bq0), "=r"(bq1) : "r"(smem_u32(&u.pre.sQ[swz128_bf16(b_r, kc8 + b_c8)])));
                     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
@@ -415,24 +422,22 @@ sm89_gdn_replayssm_v8_k(
                     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                                  : "+f"(sk0), "+f"(sk1), "+f"(sk2), "+f"(sk3) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bk0), "r"(bk1));
                 }
-                __syncthreads();
-                u.pre.scr.red.q[warp_id][gid][tid_g * 2 + 0] = sq0;
-                u.pre.scr.red.q[warp_id][gid][tid_g * 2 + 1] = sq1;
-                u.pre.scr.red.k[warp_id][gid][tid_g * 2 + 0] = sk0;
-                u.pre.scr.red.k[warp_id][gid][tid_g * 2 + 1] = sk1;
+                u.pre.red.q[warp_id][gid][tid_g * 2 + 0] = sq0;
+                u.pre.red.q[warp_id][gid][tid_g * 2 + 1] = sq1;
+                u.pre.red.k[warp_id][gid][tid_g * 2 + 0] = sk0;
+                u.pre.red.k[warp_id][gid][tid_g * 2 + 1] = sk1;
                 __syncthreads();
                 if (tid < 64) {
                     int lr = tid >> 3, ls = tid & 7, gc = c_base + lr;
                     if (gc < b_write_pos) {
-                        float qv = u.pre.scr.red.q[0][lr][ls] + u.pre.scr.red.q[1][lr][ls]
-                                 + u.pre.scr.red.q[2][lr][ls] + u.pre.scr.red.q[3][lr][ls];
-                        float kv = u.pre.scr.red.k[0][lr][ls] + u.pre.scr.red.k[1][lr][ls]
-                                 + u.pre.scr.red.k[2][lr][ls] + u.pre.scr.red.k[3][lr][ls];
+                        float qv = u.pre.red.q[0][lr][ls] + u.pre.red.q[1][lr][ls]
+                                 + u.pre.red.q[2][lr][ls] + u.pre.red.q[3][lr][ls];
+                        float kv = u.pre.red.k[0][lr][ls] + u.pre.red.k[1][lr][ls]
+                                 + u.pre.red.k[2][lr][ls] + u.pre.red.k[3][lr][ls];
                         s_scQ[gc][ls] = __float2bfloat16_rn(qv);
                         s_scK[gc][ls] = __float2bfloat16_rn(kv);
                     }
                 }
-                if (c_base + 8 < b_write_pos) __syncthreads();
             }
         }
     }

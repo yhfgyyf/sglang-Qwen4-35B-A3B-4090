@@ -7,26 +7,26 @@
 
 **[English](README.md)** | **中文**
 
-基于 [**SGLang**](https://github.com/sgl-project/sglang)（Qwen4 day-0 commit `b69214f35`）深度定制的单卡 **RTX 4090 48GB (`sm_89`)** 极限推理分支，原生支持 **`Qwen4-35B-A3B-NVFP4`** 与 **`Qwen4-35B-A3B-FP8`**（纯文本 + 原生 BF16 视觉多模态，**主模型权重与 Target `lm_head` 100% 原生无损**）：256 专家全驻留 GPU、18 个零寄存器溢出定制 SM89 CUDA 扩展（含 **`v2.3.0` Roofline 全套优化**：C++ 单调用 `S=2048` L2 驻留 HyperConnection 切片融合、GDN Prefill 零拷贝 Conv1d+QKV Split 融合、NVFP4 & FP8 MoE Shared-Expert Gate+Epilogue 融合、Tensor-Core ReplaySSM Commit + Dual Conv Scatter、L2 常驻 Slab 归约 NVFP4 MoE、1-Pass BF16 Softcap-ArgMax/Top-K 及 **Target 无损 / 仅 Draft 侧 FP8 `lm_head`**）、**`FI-SM89-Opt`** FlashInfer SM89 GDN 算子、**DFlash2-FP8** 投机解码与原生 **NVFP4 + QSA + Mamba 统一 Radix 前缀缓存及内存 HiCache**。
+基于 [**SGLang**](https://github.com/sgl-project/sglang)（Qwen4 day-0 commit `b69214f35`）深度定制的单卡 **RTX 4090 48GB (`sm_89`)** 极限推理分支，原生支持 **`Qwen4-35B-A3B-NVFP4`** 与 **`Qwen4-35B-A3B-FP8`**（纯文本 + 原生 BF16 视觉多模态，**主模型权重 100% 原生无损 & Target Greedy `lm_head` 100% Bit-Exact**）：256 专家全驻留 GPU、18 个零寄存器溢出定制 SM89 CUDA 扩展 + **`FI-SM89-Opt`** CuTe-DSL GDN 算子（含 **`v2.4.0` Roofline 与微架构极限优化**：**Exact Cauchy-Schwarz INT8 粗筛 + BF16 精确复核 Target `lm_head`** 与 Draft 融合 Top-16、**WG3 异步 `cp.async(Z)` 重叠 GDN Prefill 融合 Gated RMSNorm**、**常驻融合量化 NVFP4 MoE Prefill + 零溢出 Multi-Slab W2**、**双流异步 Shared-Expert 重叠 + 抗偏斜 MoE Decode**、**零同步 HyperConnection v24/v7**、**QSA Prefill `output_gate` 融合**（默认 100% Bit-Exact FP16）、**1-Barrier 4-Stage Decode TC 与零冲突 ReplaySSM v8** 及全部 `v2.3.0` 算子融合）、**DFlash2-FP8** 投机解码与原生 **NVFP4 + QSA + Mamba 统一 Radix 前缀缓存及内存 HiCache**。
 
 ---
 
-## 实测性能（单卡 RTX 4090 48GB，`v2.3.0` + Draft-Only FP8 `lm_head`）
+## 实测性能（单卡 RTX 4090 48GB，`v2.4.0`）
 
-> 主模型权重与 Target `lm_head` 保持 **100% 原生 BF16 / 原版权重无损**（默认 `SGLANG_QWEN4_FP8_LM_HEAD=draft` 仅为 DFlash2 草稿头缓存 `0.49 GB` Per-Channel MSE FP8 权重副本，单步稳省 `0.48–0.54 ms`，14.1K tokens 成对实测 Draft 命中率仅差 `-0.48 pp`；如需草稿头也保持 BF16 可设 `SGLANG_QWEN4_FP8_LM_HEAD=0`）。
+> 主模型权重保持 **100% 原版权重无损**，Target Greedy `lm_head`（`temperature=0`）采用 **Exact Cauchy-Schwarz INT8 粗筛 + 原生 BF16 精确 Top-K 复核**（与原生 BF16 **100.000% Bit-Exact**，非贪心 / `return_logprob` / grammar 自动回退精确 BF16；与 DFlash2 Draft 融合 Top-16 共享同一份 `489 MB` Per-Channel INT8 + CS 元数据缓存，较 `v2.3.0` 零额外显存占用）。
 
-| 测试场景 | 基线 SGLang (FP8) | **本项目 — FP8 (`v2.3.0`)** | **本项目 — NVFP4 (`v2.3.0`)** | 较基线提速 |
+| 测试场景 | 基线 SGLang (FP8) | **本项目 — FP8 (`v2.4.0`)** | **本项目 — NVFP4 (`v2.4.0`)** | 较基线提速 |
 |---|---:|---:|---:|---:|
-| **主模型 + 草稿显存** | `37.8 GB`（专家换页） | `37.38 + 0.90 GB`（全驻留 GPU，含 `0.49 GB` Draft FP8 头） | **`24.31 + 0.90 GB`**（净省 `13.07 GB`，全驻留） | **零换页** |
-| **显存 KV / 最大并发** | `1.05M`（伴随换页） | `563,968` GPU（`2.26M` HiCache 3×）/ `B=10` *(`LM_HEAD=0` 为 `644K`)* | **`~2.14M` 纯显存**（`0.91`）/ `1.65M` GPU + `4.13M` HiCache（`0.85`）/ **`B=32`** | **最高 3.8× KV / 3.2× 并发** |
-| **冷启动长文 Prefill (25K–80.1K)** | `1,950 tok/s` | **`25,875 – 28,053 tok/s`**（80.1K `25,999`，37K `26,620`，61.5K `25,992`，25.1K `25,875`，`B=4×6K` `24,495`，**`B=10×6.2K` 达 `28,053`**） | **`26,134 – 28,079 tok/s`**（37K `26,439`，25.1K `26,398`，61.5K `26,134`，`B=4×6K` `24,887`，**`B=10×6.2K` 达 `28,079`**） | **13.3–14.4×** |
-| **前缀缓存 TTFT**（37K / 434K） | `~24.8 s`（48.5K 冷算） | **`67.8–83.0 ms`** B=1 / **`210 ms`** B=10；**`212.9 ms`**（434K） | **`61.2–71.0 ms`** B=1 / **`122.4 ms`** B=10（37K） | **较冷算提速 36–113×** |
-| **单并发 Decode (`B=1`，常规任务)** | `33.5 tok/s` | Math **`477.0`**、CN+Code **`402.6`**、EN **`223.0`**（**`12.5 ms/步`**） | Math **`586.6`**、CN+Code **`569.2`**、EN **`244.3`**（**`10.4–10.6 ms/步`**） | **7.3–17.5×** |
-| **单并发 Decode (`B=1`，重复文档高命中 90–95%)** | `33.5 tok/s` | 中位 **`611.0`** / 峰值 **`616.4 tok/s`**（`12.5 ms/步`，`7.28/8` 命中） | 中位 **`734.7`** / 峰值 **`749.9 tok/s`**（客户端峰值 `737.1`，**`10.0–10.6 ms/步`**，`7.66/8` 命中） | **18.4–22.4×** |
-| **10 并发 Decode (`B=10`，独立 EN/Coding)** | `~123 tok/s` | **`20.4–24.1 ms/步`**（Coding **`937.5`** / 单路 `110.3`） | **`16.3–18.8 ms/步`**（EN **`1,206`**，Coding **`1,269.8`** / 单路 **`145.2`**） | **7.6–10.3×** |
-| **10 并发 Decode (`B=10`，重复文档高命中 96–97%)** | `~123 tok/s` | 纯解码 **`3,651`** / 峰值 **`3,792.4 tok/s`**（最小 `20.4 ms/步`，整批 **`2,879–2,978`**） | 纯解码 **`4,417`** / 峰值 **`4,801.9 tok/s`**（最小 **`16.29 ms/步`**，整批 **`3,343–3,561`**） | **最高 39.0×** |
-| **高并发 Decode (`B=24 / B=32`，独立请求)** | OOM / 换页 | 显存上限 `B=10` | `B=24` Coding **`2,347.2`**（单路 `114.2`，EN `2,148`）；`B=32` Coding **`2,813.8`**（单路 `101.0`，最小 **`26.9 ms/步`**，峰值 **`3,089.5`**） | **最高 25.1×** |
-| **高并发 Decode (`B=24 / B=32`，重复文档高命中 96–97%)** | OOM / 换页 | 显存上限 `B=10` | `B=24` 纯解码 **`6,903`** / 峰值 **`8,068.5 tok/s`**（最小 **`22.9 ms/步`**，整批 **`6,657`**）；`B=32` 纯解码 **`7,968`** / 峰值 **`9,435.4 tok/s`**（共享 `9,343` / 独立 `9,435`，最小 **`26.4 ms/步`**，整批 **`7,637`**） | **最高 76.7×** |
+| **主模型 + 草稿显存** | `37.8 GB`（专家换页） | `37.38 + 0.90 GB`（全驻留 GPU，含 `0.49 GB` 共享 INT8 CS 头） | **`24.31 + 0.90 GB`**（净省 `13.07 GB`，全驻留） | **零换页** |
+| **显存 KV / 最大并发** | `1.05M`（伴随换页） | `554,624` GPU（`2.22M` HiCache 3×）/ `B=10` | **`~2.14M` 纯显存**（`0.91`）/ `1.64M` GPU + `4.10M` HiCache（`0.85`）/ **`B=32`** | **最高 3.8× KV / 3.2× 并发** |
+| **冷启动长文 Prefill (35K–91.1K)** | `1,950 tok/s` | **`25,486 – 27,319 tok/s`**（37K `27,226`，**54.7K `27,319`**，**91.1K `26,810`**，`B=4×8.9K` `25,486`，`B=10×9.1K` `25,794`） | **`25,879 – 27,701 tok/s`**（**37K `27,701`**，**54.7K `27,554`**，**91.1K `27,097`**，`B=4×8.9K` `25,918`，`B=10×9.1K` `26,199`） | **13.3–14.2×** |
+| **前缀缓存 TTFT**（54.7K / 434K） | `~24.8 s`（48.5K 冷算） | **`73.8 ms`** B=1 / **`159.0 ms`** B=10（54.7K）；**`212.9 ms`**（434K） | **`71.9 ms`** B=1 / **`145.7 ms`** B=10（54.7K） | **较冷算提速 35–116×** |
+| **单并发 Decode (`B=1`，常规任务)** | `33.5 tok/s` | Math **`502.6`**、EN **`347.2`**、CN+Code **`257.7`**（**`11.55–11.81 ms/步`**） | Math **`584.3–641.9`**、EN **`391.5`**、CN+Code **`361.8`**（**`9.67–9.78 ms/步`**） | **10.8–19.2×** |
+| **单并发 Decode (`B=1`，重复文档高命中 93–96%)** | `33.5 tok/s` | 中位 **`642.2`** / 峰值 **`651.4 tok/s`**（客户端峰值 `645.3`，最小 **`11.95 ms/步`**） | 中位 **`780.9`** / 峰值 **`792.6 tok/s`**（客户端峰值 `787.7`，最小 **`10.03 ms/步`**，`7.73/8` 命中） | **19.4–23.7×** |
+| **10 并发 Decode (`B=10`，独立 Coding)** | `~123 tok/s` | Coding **`951.3`** 整批（峰值 `1,092.9` / 单路 `107.9`） | Coding **`1,389.6`** 整批（峰值 **`1,563.5`** / 单路 **`157.2`**，最小 `18.79 ms/步`） | **7.7–11.3×** |
+| **10 并发 Decode (`B=10`，重复文档高命中 96–97%)** | `~123 tok/s` | 纯解码 **`3,378`** / 峰值 **`3,933.7 tok/s`**（最小 **`19.73 ms/步`**，整批 **`2,985`**） | 纯解码 **`3,944`** / 峰值 **`4,751.3 tok/s`**（最小 **`16.48 ms/步`**，整批 **`3,431`**） | **最高 38.6×** |
+| **高并发 Decode (`B=24 / B=32`，独立 Coding)** | OOM / 换页 | 显存上限 `B=10` | `B=24` Coding **`2,411.1`**（单路 `116.8`，峰值 **`3,229`**）；`B=32` Coding **`2,729.8`**（单路 `100.1`，峰值 **`3,234.5`**） | **最高 26.3×** |
+| **高并发 Decode (`B=24 / B=32`，重复文档高命中)** | OOM / 换页 | 显存上限 `B=10` | `B=24` 峰值 **`8,001.8 tok/s`**（最小 **`22.77 ms/步`**）；`B=32` 峰值 **`9,640.3 tok/s`**（最小 **`25.82 ms/步`**，中位 `26.03 ms`） | **最高 78.4×** |
 
 ---
 
@@ -78,10 +78,10 @@ pip install torch triton sglang-kernel transformers
 
 # 2. 安装最新版 FlashInfer (0.7.6.post1，自动拉取 nvidia-cutlass-dsl>=4.8.0 与 apache-tvm-ffi)
 #    可直接从本仓库 Release 下载，或从 PyPI 安装（pip install -U flashinfer-python==0.7.6.post1）：
-pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.3.0/flashinfer_python-0.7.6.post1-py3-none-any.whl
+pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.4.0/flashinfer_python-0.7.6.post1-py3-none-any.whl
 
-# 3. 安装 Release 推理引擎 v2.3.0 whl（Python 3.12 + CUDA 13.0，内置 18 个预编译 SM89 .so + sm89_fi_gdn，跨版本自动 JIT 编译）
-pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.3.0/sglang_qwen4_4090_cu130-2.3.0-cp312-cp312-linux_x86_64.whl
+# 3. 安装 Release 推理引擎 v2.4.0 whl（Python 3.12 + CUDA 13.0，内置 18 个预编译 SM89 .so + sm89_fi_gdn，跨版本自动 JIT 编译）
+pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.4.0/sglang_qwen4_4090_cu130-2.4.0-cp312-cp312-linux_x86_64.whl
 ```
 
 ### 方式 B：从源码安装
@@ -113,7 +113,7 @@ sglang-qwen4-check-env
 | **最大并发 / Mamba 槽位** | **`B=32`** / **`128`** GPU Mamba 槽位 | `B=10` / `48` GPU + `145` 内存槽位 | `B=10` / `48` GPU（关 Radix 为 `10`） |
 | **纯 GPU 显存 KV 容量** | **`~2.14M` tokens**（`0.91`；或 `0.85` 下 `1.65M` GPU + `4.13M` HiCache） | `563,968` tokens（`3.02 GB` 显存；`LM_HEAD=0` 为 `644K`） | `~550K–780K` GPU 热区 + `1.05M` UVA |
 | **KV / 前缀缓存总容量** | **`~2.14M` 纯显存**（加 `--hicache-ratio 1.5` 可扩至 `4.1M+`） | **`2.26M`**（`564K` GPU L1 + `1.69M` 内存 L2） | **`~1.6M–1.8M`**（支持单条 `1M` / `10×105K` 独立并发） |
-| **Prefill / Decode 速度** | **`26.1–28.1K`** Prefill，**`10.4 ms`** B=1（高命中 **`750`**），**`16.3–18.8 ms`** B=10（高命中 **`4,802`**），B=32 Coding **`2,814`** / 高命中峰值 **`9,435 tok/s`** | **`25.9–28.1K`** Prefill，**`12.5 ms`** B=1（高命中 **`616`**），**`20.4–24.1 ms`** B=10（高命中 **`3,792`**） | GPU 热区满速，溢出冷槽经 PCIe 读取；开机 `0 B` 锁页内存 |
+| **Prefill / Decode 速度** | **`25.9–27.7K`** Prefill，**`9.67 ms`** B=1（高命中 **`793`**），**`16.5–18.8 ms`** B=10（Coding `1,390` / 高命中 **`4,751`**），B=32 **`25.82 ms`** / 高命中峰值 **`9,640 tok/s`** | **`25.5–27.3K`** Prefill，**`11.55 ms`** B=1（高命中 **`651`**），**`19.7 ms`** B=10（高命中 **`3,934`**） | GPU 热区满速，溢出冷槽经 PCIe 读取；开机 `0 B` 锁页内存 |
 
 ### 方式 1：`Qwen4-35B-A3B-NVFP4` — 纯显存高并发（`B=32`，`2.29M` 纯显存 KV）
 

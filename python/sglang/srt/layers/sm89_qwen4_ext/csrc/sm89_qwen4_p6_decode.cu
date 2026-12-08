@@ -1358,19 +1358,21 @@ sm89_bf16_decode_tc_kernel(
     const int b_swz_k0 = swizzle128_bf16(b_ld_row, warp_id * 4 + 0 + b_ld_half);
     const int b_swz_k1 = swizzle128_bf16(b_ld_row, warp_id * 4 + 2 + b_ld_half);
 
+    // V24-7: 1-barrier 4-stage pipeline (halves __syncthreads() per K-tile: 2 -> 1!)
+    // At iter i, __syncthreads() BOTH publishes stage (i&3) AND retires stage ((i-1)&3 == (i+3)&3)
+    // so next_load=(i+3) can be issued immediately in parallel with MMA on cur=(i&3)!
     for (int i = 0; i < num_tiles; ++i) {
         int cur = i & 3;
+        int rem = num_tiles - 1 - i;
+        if (rem >= 2)      asm volatile("cp.async.wait_group 2;\n");
+        else if (rem == 1) asm volatile("cp.async.wait_group 1;\n");
+        else               asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+
         int next_load = i + (STAGES - 1);
         if (next_load < num_tiles) {
             issue_tile(next_load & 3, next_load);
-            asm volatile("cp.async.wait_group 3;\n");
-        } else {
-            int rem = num_tiles - 1 - i;
-            if (rem == 2)      asm volatile("cp.async.wait_group 2;\n");
-            else if (rem == 1) asm volatile("cp.async.wait_group 1;\n");
-            else               asm volatile("cp.async.wait_group 0;\n");
         }
-        __syncthreads();
 
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
@@ -1385,8 +1387,8 @@ sm89_bf16_decode_tc_kernel(
                          : "=r"(b0), "=r"(b1) : "r"(baddr));
             mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
         }
-        __syncthreads();
     }
+    __syncthreads();
 
     float* s_red = reinterpret_cast<float*>(&s_w[0][0][0]);
     auto red_at = [&](int w, int r, int m) -> float& { return s_red[(w * 16 + r) * 9 + m]; };
@@ -1466,6 +1468,7 @@ sm89_bf16_decode_tc_gate_up_silu_kernel(
     const int b_swz_k0 = swizzle128_bf16(b_ld_row, warp_id * 4 + 0 + b_ld_half);
     const int b_swz_k1 = swizzle128_bf16(b_ld_row, warp_id * 4 + 2 + b_ld_half);
 
+    // 3-stage pipeline (keep 2 groups in flight during wait_group 2 for max GDDR6X MLP!) + stride-9 reduction
     for (int i = 0; i < num_tiles; ++i) {
         int cur = i % STAGES;
         int next_load = i + (STAGES - 1);
@@ -1501,8 +1504,8 @@ sm89_bf16_decode_tc_gate_up_silu_kernel(
 
     float* s_rg = reinterpret_cast<float*>(&s_wg[0][0][0]);
     float* s_ru = reinterpret_cast<float*>(&s_wu[0][0][0]);
-    auto rg = [&](int w, int r, int m) -> float& { return s_rg[(w * 16 + r) * 8 + m]; };
-    auto ru = [&](int w, int r, int m) -> float& { return s_ru[(w * 16 + r) * 8 + m]; };
+    auto rg = [&](int w, int r, int m) -> float& { return s_rg[(w * 16 + r) * 9 + m]; };
+    auto ru = [&](int w, int r, int m) -> float& { return s_ru[(w * 16 + r) * 9 + m]; };
     rg(warp_id, gid,     tid_g * 2)     = dg0; rg(warp_id, gid,     tid_g * 2 + 1) = dg1;
     rg(warp_id, gid + 8, tid_g * 2)     = dg2; rg(warp_id, gid + 8, tid_g * 2 + 1) = dg3;
     ru(warp_id, gid,     tid_g * 2)     = du0; ru(warp_id, gid,     tid_g * 2 + 1) = du1;
@@ -1598,19 +1601,19 @@ sm89_bf16_decode_tc_splitk_kernel(
     const int b_swz_k0 = swizzle128_bf16(b_ld_row, warp_id * 4 + 0 + b_ld_half);
     const int b_swz_k1 = swizzle128_bf16(b_ld_row, warp_id * 4 + 2 + b_ld_half);
 
+    // V24-7: 1-barrier 4-stage pipeline
     for (int i = 0; i < num_tiles; ++i) {
         int cur = i & 3;
+        int rem = num_tiles - 1 - i;
+        if (rem >= 2)      asm volatile("cp.async.wait_group 2;\n");
+        else if (rem == 1) asm volatile("cp.async.wait_group 1;\n");
+        else               asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+
         int next_load = i + (STAGES - 1);
         if (next_load < num_tiles) {
             issue_tile(next_load & 3, t_start + next_load);
-            asm volatile("cp.async.wait_group 3;\n");
-        } else {
-            int rem = num_tiles - 1 - i;
-            if (rem == 2)      asm volatile("cp.async.wait_group 2;\n");
-            else if (rem == 1) asm volatile("cp.async.wait_group 1;\n");
-            else               asm volatile("cp.async.wait_group 0;\n");
         }
-        __syncthreads();
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
             int aswz = (kk == 0) ? a_swz_k0 : a_swz_k1;
@@ -1624,8 +1627,8 @@ sm89_bf16_decode_tc_splitk_kernel(
                          : "=r"(b0), "=r"(b1) : "r"(baddr));
             mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
         }
-        __syncthreads();
     }
+    __syncthreads();
 
     float* s_red = reinterpret_cast<float*>(&s_w[0][0][0]);
     auto red_at = [&](int w, int r, int m) -> float& { return s_red[(w * 16 + r) * 9 + m]; };

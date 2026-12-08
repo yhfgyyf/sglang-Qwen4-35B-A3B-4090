@@ -295,6 +295,7 @@ def candidate_topk(
         not use_quant_head
         and not is_dense_head_weight(weight)
         and getattr(lm_head, "_sm89_fp8_mode", None) not in ("draft", "both")
+        and getattr(lm_head, "_sm89_cs_i8_w", None) is None
     ):
         raise RuntimeError(
             "DFlash candidate top-k requires a dense FP16/BF16/FP32 target lm_head "
@@ -312,6 +313,19 @@ def candidate_topk(
         if tp
         else int(lm_head.shard_indices.num_org_elements)
     )
+    # SM89-V24-1: Zero-spill fused INT8 lm_head + Top-K (eliminates [M, V] logits write + read!)
+    if (
+        tp
+        and not with_partition
+        and getattr(lm_head, "_sm89_cs_i8_w", None) is not None
+        and hidden.is_cuda
+        and hidden.dim() == 2
+        and 1 <= k <= 32
+        and 0 < hidden.shape[0] <= 512
+    ):
+        from sglang.srt.layers.sm89_qwen4_p5_helpers import sm89_int8_lmhead_fused_topk
+        vals, ids = sm89_int8_lmhead_fused_topk(hidden, lm_head, k, num_org=num_org)
+        return ids.long(), vals, None
     logits = _project_candidate_logits(
         hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
     )

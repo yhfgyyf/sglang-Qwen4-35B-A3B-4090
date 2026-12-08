@@ -1257,6 +1257,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 lm_head, getattr(lm_head, "quant_method", None)
             )
             or getattr(lm_head, "_sm89_fp8_mode", None) in ("draft", "both")
+            or getattr(lm_head, "_sm89_cs_i8_w", None) is not None
         )
 
         if self.selector is not None:
@@ -2014,6 +2015,13 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if hidden_states.numel() == 0:
             return torch.empty((0,), dtype=torch.long, device=hidden_states.device)
+
+        # SM89-V24-1: Zero-spill fused INT8 lm_head ArgMax (no [M, V] logits write)
+        if getattr(lm_head, "_sm89_cs_i8_w", None) is not None and getattr(lm_head, "tp_size", 1) == 1:
+            from sglang.srt.layers.sm89_qwen4_p5_helpers import sm89_int8_lmhead_fused_topk
+            num_org = int(getattr(lm_head, "org_vocab_size", 0)) or None
+            _, ids = sm89_int8_lmhead_fused_topk(hidden_states, lm_head, 1, num_org=num_org)
+            return ids.squeeze(-1).to(torch.long)
 
         # SM89-P5-DFW-GREEDY
         if getattr(lm_head, "_sm89_fp8_mode", None) in ("draft", "both"):

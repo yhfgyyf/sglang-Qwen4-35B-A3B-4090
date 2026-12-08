@@ -1837,6 +1837,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     else None
                 ),
                 use_qk_l2norm_in_kernel=not _prefill_qk_normalized,
+                fused_norm_z=(
+                    None if forward_metadata.has_mamba_track_mask else kwargs.get("fused_norm_z")
+                ),
+                fused_norm_weight=(
+                    None if forward_metadata.has_mamba_track_mask else kwargs.get("fused_norm_weight")
+                ),
+                fused_norm_eps=kwargs.get("fused_norm_eps", 1e-6),
+                fused_norm_done=(
+                    None if forward_metadata.has_mamba_track_mask else kwargs.get("fused_norm_done")
+                ),
             )
 
             if is_npu() and last_recurrent_state is not None:

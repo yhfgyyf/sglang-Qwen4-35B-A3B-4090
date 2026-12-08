@@ -45,11 +45,19 @@ DEFAULT_SM89_SHARED_ENV: dict[str, str] = {
     "SGLANG_QWEN4_SM89_REPLAYSSM": "1",
     "SGLANG_QWEN4_SM89_REPLAYSSM_MAX_B": "32",
     "SGLANG_QWEN4_REPLAYSSM_LAZY_FOLD_BF16": "1",
-    # v2.3.0 Roofline Optimizations (TC ReplaySSM Commit + Dual Conv, C++ L2-Sliced HC, Zero-Copy GDN Conv1d+Split, Shared-Expert MoE Fusion)
+    # v2.3.0 + v2.4.0 Roofline Optimizations (Bit-Exact Cauchy-Schwarz INT8 Target lm_head + Draft Fused Top-K, WG3-Overlapped GDN Fused Gated RMSNorm, Persistent NVFP4 MoE, Dual-Stream Async Shared Expert, HC v24/v7, QSA Fused Output Gate)
     "SGLANG_QWEN4_SM89_REPLAYSSM_COMMIT": "1",
     "SGLANG_QWEN4_SM89_HC_OPT2A": "1",
+    "SGLANG_QWEN4_SM89_HC_V24": "2",
+    "SGLANG_QWEN4_SM89_HC_V7": "2",
+    "SGLANG_QWEN4_SM89_HC_DOWN_RED": "4",
     "SGLANG_QWEN4_SM89_GDN_CONV_SPLIT": "1",
+    "SGLANG_QWEN4_SM89_FI_GDN_FUSED_NORM": "1",
     "SGLANG_QWEN4_SM89_MOE_SHARED_FUSE": "1",
+    "SGLANG_QWEN4_SM89_MOE_ASYNC_SHARED": "1",
+    "SGLANG_QWEN4_SM89_CS_LM_HEAD": "1",
+    "SGLANG_QWEN4_SM89_QSA_FUSE_GATE": "1",
+    "SGLANG_QWEN4_SM89_QSA_PF_V24": "0",
     # Safe DFlash2 CUDA Graph flags
     "SGLANG_OPT_DFLASH_AUX_GRAPH": "0",
     "SGLANG_OPT_DFLASH_COMMIT_METADATA": "0",
@@ -194,6 +202,8 @@ def main(argv: list[str] | None = None) -> int:
         env.setdefault("SGLANG_QWEN4_SM89_NVFP4_MOE", "1")
         env.setdefault("SGLANG_QWEN4_SM89_NVFP4_MOE_SPLIT", "4")
         env.setdefault("SGLANG_QWEN4_SM89_NVFP4_MOE_SLAB_RED", "1")
+        env.setdefault("SGLANG_QWEN4_SM89_NVFP4_PF_V24", "1")
+        env.setdefault("SGLANG_QWEN4_SM89_NVFP4_DEC_V24", "1")
         env.setdefault("SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT", "0")
     else:
         env.setdefault("SGLANG_QWEN4_SM89_MOE", "1")

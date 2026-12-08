@@ -1719,10 +1719,22 @@ class QwenSparseAttnBackend(AttentionBackend):
         output_gate: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
+        gate_fused = [False]
         output = self._forward_extend(
-            q, k, v, layer, forward_batch, save_kv_cache, topk_indices, **kwargs
+            q,
+            k,
+            v,
+            layer,
+            forward_batch,
+            save_kv_cache,
+            topk_indices,
+            output_gate=output_gate,
+            _gate_fused=gate_fused,
+            **kwargs,
         )
-        return self._finish_output(output, q.dtype, output_gate)
+        return self._finish_output(
+            output, q.dtype, None if gate_fused[0] else output_gate
+        )
 
     def _forward_extend(
         self,
@@ -1733,6 +1745,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         forward_batch,
         save_kv_cache: bool = True,
         topk_indices: Optional[torch.Tensor] = None,
+        output_gate: Optional[torch.Tensor] = None,
+        _gate_fused: Optional[list] = None,
         **kwargs,
     ) -> torch.Tensor:
         if topk_indices is None:
@@ -1854,6 +1868,24 @@ class QwenSparseAttnBackend(AttentionBackend):
                     return t if (t.dtype == torch.int32 and t.is_contiguous()) else t.to(torch.int32).contiguous()
 
                 q_c = q if q.is_contiguous() else q.contiguous()
+                gate_t = None
+                if (
+                    output_gate is not None
+                    and output_gate.is_cuda
+                    and output_gate.dtype == torch.bfloat16
+                    and output_gate.stride(-1) == 1
+                    and output_gate.shape[0] >= num_valid_rows
+                    and (
+                        (
+                            output_gate.ndim == 3
+                            and output_gate.shape[1] == 16
+                            and output_gate.shape[2] == 256
+                        )
+                        or (output_gate.ndim == 2 and output_gate.shape[1] == 4096)
+                    )
+                    and os.environ.get("SGLANG_QWEN4_SM89_QSA_FUSE_GATE", "1") != "0"
+                ):
+                    gate_t = output_gate[:num_valid_rows]
                 pf_v2_min_q = int(os.environ.get("SGLANG_QWEN4_SM89_QSA_PF_V2_MIN_Q", "1024"))
                 if (
                     os.environ.get("SGLANG_QWEN4_SM89_QSA_PF_V2", "1") != "0"
@@ -1880,6 +1912,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                         hvc,
                         hvs,
                         n_gpu,
+                        gate_t,
                     )
                 else:
                     output = ext.qsa_prefill_nvfp4_w4a8(
@@ -1899,7 +1932,10 @@ class QwenSparseAttnBackend(AttentionBackend):
                         hvc,
                         hvs,
                         n_gpu,
+                        gate_t,
                     )
+                if gate_t is not None and _gate_fused is not None:
+                    _gate_fused[0] = True
                 return self._pad_extend_output(output, num_output_rows)
         packed_k, packed_v = pack_qsa_prefill_kv(
             k=k_cache,

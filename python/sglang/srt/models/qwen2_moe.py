@@ -899,6 +899,58 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             final_hidden_states = self.experts(hidden_states, topk_output)
         elif (
             self.alt_stream is not None
+            and self.shared_expert is not None
+            and use_fused_gate
+            and not defer_finalize
+            and hidden_states.shape[0] > 4
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and self.shared_expert_gate.weight.dtype == torch.bfloat16
+            and not torch.compiler.is_compiling()
+            and not (
+                get_exec().moe.enable_paged_experts and is_in_breakable_cuda_graph()
+            )
+            and os.environ.get("SGLANG_QWEN4_SM89_MOE_SHARED_FUSE", "1") == "1"
+            and os.environ.get("SGLANG_QWEN4_SM89_MOE_ASYNC_SHARED", "1") == "1"
+            and getattr(self.experts, "_sm89_nvfp4_async_shared", False)
+        ):
+            # V24-6: Dual-stream Shared Expert on alt_stream + CUDA-Event-synced fused W2 epilogue!
+            # Works in BOTH Decode CUDA Graphs and Prefill Eager; eliminates hidden_states.clone()
+            # and 40x separate fused_gate_sigmoid_mul_add while overlapping Shared Expert behind MoE!
+            current_stream = torch.cuda.current_stream()
+            sh_ev = getattr(self, "_sm89_sh_event", None)
+            if sh_ev is None:
+                sh_ev = torch.cuda.Event()
+                self._sm89_sh_event = sh_ev
+            self.alt_stream.wait_stream(current_stream)
+            with torch.cuda.stream(self.alt_stream):
+                shared_output = self._forward_shared_experts(
+                    hidden_states, apply_gate=False
+                )
+                sh_ev.record(self.alt_stream)
+            hidden_states.record_stream(self.alt_stream)
+            shared_output.record_stream(current_stream)
+            _sgw_sq = self.shared_expert_gate.weight.squeeze()
+            self.experts._sm89_pending_shared_add = (
+                shared_output,
+                _sgw_sq,
+                int(sh_ev.cuda_event),
+            )
+            try:
+                final_hidden_states = self._forward_router_experts(
+                    hidden_states, defer_finalize=False
+                )
+            finally:
+                _consumed = (
+                    getattr(self.experts, "_sm89_pending_shared_add", None) is None
+                )
+                if _consumed:
+                    shared_output = None
+                else:
+                    self.experts._sm89_pending_shared_add = None
+                    current_stream.wait_event(sh_ev)
+        elif (
+            self.alt_stream is not None
             and get_is_capture_mode()
             and not torch.compiler.is_compiling()
             # Paged experts run as an eager break, which must end the segment on the

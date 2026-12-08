@@ -3052,10 +3052,23 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 logger.info("[SM89-P5] Quantized %d GatedResidual HC Mix layers to FP8 (freed BF16 weights).", _hc_cnt)
                 _p5_freed = True
         _lm_fp8_mode = _os.environ.get("SGLANG_QWEN4_FP8_LM_HEAD", "0")
-        if _lm_fp8_mode in ("draft", "both") and hasattr(self, "lm_head") and self.lm_head is not None:
-            from sglang.srt.layers.sm89_qwen4_p5_helpers import prepare_sm89_fp8_lm_head
-            if prepare_sm89_fp8_lm_head(self.lm_head, _lm_fp8_mode):
-                _p5_freed = True
+        _cs_lm_env = _os.environ.get("SGLANG_QWEN4_SM89_CS_LM_HEAD", "1")
+        if hasattr(self, "lm_head") and self.lm_head is not None:
+            if (_lm_fp8_mode == "draft" and _cs_lm_env != "0") or (
+                _lm_fp8_mode == "0" and _os.environ.get("SGLANG_QWEN4_SM89_CS_LM_HEAD", "0") == "1"
+            ):
+                from sglang.srt.layers.sm89_qwen4_p5_helpers import (
+                    prepare_sm89_fp8_lm_head,
+                    prepare_sm89_int8_cs_lm_head,
+                )
+                if prepare_sm89_int8_cs_lm_head(self.lm_head):
+                    _p5_freed = True
+                elif _lm_fp8_mode == "draft" and prepare_sm89_fp8_lm_head(self.lm_head, "draft"):
+                    _p5_freed = True
+            elif _lm_fp8_mode in ("draft", "both"):
+                from sglang.srt.layers.sm89_qwen4_p5_helpers import prepare_sm89_fp8_lm_head
+                if prepare_sm89_fp8_lm_head(self.lm_head, _lm_fp8_mode):
+                    _p5_freed = True
         if _p5_freed and torch.cuda.is_available():
             torch.cuda.empty_cache()
 

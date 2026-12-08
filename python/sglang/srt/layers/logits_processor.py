@@ -1230,6 +1230,29 @@ class LogitsProcessor(nn.Module):
             if use_logits_buffer and not self.do_tensor_parallel_all_gather
             else None
         )
+        # SM89-V24-1: Defer lm_head out of Target Verify CUDA Graph so greedy verify
+        # runs 100% Bit-Exact Cauchy-Schwarz INT8 ArgMax (zero [M, V] logits DRAM write!)
+        # while non-greedy/logprob/grammar computes exact BF16 logits in finish_deferred_gather().
+        if (
+            os.environ.get("SGLANG_QWEN4_SM89_CS_LM_HEAD", "1") != "0"
+            and self.defer_verify_gather
+            and not self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and logits_metadata.forward_mode.is_target_verify()
+            and not logits_metadata.extend_return_logprob
+            and getattr(lm_head, "_sm89_cs_i8_w", None) is not None
+            and embedding_bias is None
+            and not (self.use_fp32_lm_head or self.use_fp32_lm_head_output)
+            and not (hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"))
+            and (self.logit_scale is None or self.logit_scale > 0)
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.dim() == 2
+            and hidden_states.shape[0] <= 512
+        ):
+            self._sm89_cs_deferred_lm_head = lm_head
+            return hidden_states.contiguous()
+
         with get_forward().scoped(lora_batch_layout=lora_batch_layout):
             logits = self._compute_lm_head(
                 hidden_states, lm_head, embedding_bias, out=logits_buffer
@@ -1392,6 +1415,19 @@ class LogitsProcessor(nn.Module):
         return False
 
     def finish_deferred_gather(self, logits: torch.Tensor) -> torch.Tensor:
+        _cs_head = getattr(self, "_sm89_cs_deferred_lm_head", None)
+        if (
+            _cs_head is not None
+            and not self.do_tensor_parallel_all_gather
+            and logits.is_cuda
+            and logits.dtype == torch.bfloat16
+            and logits.dim() == 2
+            and logits.shape[-1] == _cs_head._sm89_cs_i8_w.shape[1]
+        ):
+            # Non-greedy / logprobs / grammar fallback: exact BF16 lm_head
+            logits = self._compute_lm_head(logits, _cs_head, None, out=None)
+            if self.logit_scale is not None:
+                logits.mul_(self.logit_scale)
         if (
             not self.do_tensor_parallel_all_gather
             and logits.is_cuda
@@ -1410,6 +1446,29 @@ class LogitsProcessor(nn.Module):
         return self._logits_gatherer(logits)[:, : self.vocab_size].float()
 
     def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
+        _cs_head = getattr(self, "_sm89_cs_deferred_lm_head", None)
+        if (
+            _cs_head is not None
+            and not self.do_tensor_parallel_all_gather
+            and logits.is_cuda
+            and logits.dtype == torch.bfloat16
+            and logits.dim() == 2
+            and logits.shape[0] <= 512
+            and logits.shape[-1] == _cs_head._sm89_cs_i8_w.shape[1]
+        ):
+            from sglang.srt.layers.sm89_qwen4_p5_helpers import sm89_int8_cs_exact_argmax
+            _sc = float(self.final_logit_softcapping or 0.0)
+            if _sc > 0.0 and self.logit_scale is not None and self.logit_scale > 0:
+                _sc = _sc / float(self.logit_scale)
+            if not getattr(LogitsProcessor, "_sm89_cs_logged", False):
+                LogitsProcessor._sm89_cs_logged = True
+                logger.info(
+                    "[SM89-V24-1] Exact Cauchy-Schwarz INT8 Target ArgMax active! shape=%s vocab=%d softcap=%s",
+                    tuple(logits.shape),
+                    self.vocab_size,
+                    self.final_logit_softcapping,
+                )
+            return sm89_int8_cs_exact_argmax(logits, _cs_head, softcap=_sc, num_org=self.vocab_size)
         if (
             not self.do_tensor_parallel_all_gather
             and logits.is_cuda

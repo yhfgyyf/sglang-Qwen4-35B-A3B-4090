@@ -9,7 +9,49 @@ import torch.nn as nn
 
 logger = logging.getLogger(__name__)
 
-from sglang.srt.layers.sm89_qwen4_ext import load_sm89_ext
+try:
+    from sglang.srt.layers.sm89_qwen4_ext import load_sm89_ext as _pkg_load_sm89_ext
+except ImportError:
+    _pkg_load_sm89_ext = None
+
+_TC_EXT_PATHS = {
+    "p4": ("sm89_qwen4_p4", "/home/tc/qwen4_opt_20261204/sm89_qwen4_ext/build_p4/sm89_qwen4_p4.so"),
+    "p5": ("sm89_qwen4_p5", "/home/tc/qwen4_opt_20261204/sm89_qwen4_ext/build_p5/sm89_qwen4_p5.so"),
+    "p5t": ("sm89_qwen4_p5t", "/home/tc/qwen4_opt_20261204/sm89_qwen4_ext/build_p5t/sm89_qwen4_p5t.so"),
+    "p5_hc": ("sm89_qwen4_p5_hc", "/home/tc/qwen4_opt_20261204/sm89_qwen4_ext/build_p5_hc/sm89_qwen4_p5_hc.so"),
+    "p6_dec": ("sm89_qwen4_p6_decode", "/home/tc/qwen4_opt_20261204/sm89_qwen4_ext/build_p6_dec/sm89_qwen4_p6_decode.so"),
+    "p7_turbo": ("sm89_qwen4_p7_turbo", "/home/tc/qwen4_opt_20261204/sm89_qwen4_ext/build_p7/sm89_qwen4_p7_turbo.so"),
+    "p8_bf16": ("sm89_qwen4_p8_bf16", "/home/tc/qwen4_opt_20261204/sm89_qwen4_ext/build_p8_bf16/sm89_qwen4_p8_bf16.so"),
+    "p8_gdn": ("sm89_qwen4_p8_gdn", "/home/tc/qwen4_opt_20261204/sm89_qwen4_ext/build_p8_gdn/sm89_qwen4_p8_gdn.so"),
+    "fp8_moe_pf": ("sm89_qwen4_fp8_moe_pf_final", "/home/tc/qwen4_fp8_opt_20261206/build_fp8_moe_final/sm89_qwen4_fp8_moe_pf_final.so"),
+    "bf16_lt_v2": ("sm89_bf16_lt_v2", "/home/tc/qwen4_fp8_opt_20261206/build_bf16_lt_v2/sm89_bf16_lt_v2.so"),
+    "p2_final": ("sm89_qwen4_p2_final", "/home/tc/qwen4_fp8_opt_20261206/build_p2_final/sm89_qwen4_p2_final.so"),
+    "p2_tc": ("sm89_qwen4_fp8_p2_tc", "/home/tc/qwen4_fp8_opt_20261206/build_p2_tc/sm89_qwen4_fp8_p2_tc.so"),
+    "replayssm": ("sm89_qwen4_replayssm", "/home/tc/qwen4_fp8_opt_20261206/build_replayssm/sm89_qwen4_replayssm.so"),
+    "fast_logits": ("sm89_qwen4_fast_logits", "/home/tc/qwen4_opt_20261204/sm89_qwen4_ext/build_fast_logits/sm89_qwen4_fast_logits.so"),
+}
+_TC_EXT_CACHE: dict[str, object] = {}
+
+
+def load_sm89_ext(key: str):
+    if _pkg_load_sm89_ext is not None:
+        return _pkg_load_sm89_ext(key)
+    if key in _TC_EXT_CACHE:
+        return _TC_EXT_CACHE[key]
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
+        _TC_EXT_CACHE[key] = None
+        return None
+    item = _TC_EXT_PATHS.get(key)
+    if item is None or not os.path.exists(item[1]):
+        _TC_EXT_CACHE[key] = None
+        return None
+    spec = importlib.util.spec_from_file_location(item[0], item[1])
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    if hasattr(mod, "init_scratch") and not torch.cuda.is_current_stream_capturing():
+        mod.init_scratch()
+    _TC_EXT_CACHE[key] = mod
+    return mod
 
 
 def _load_ext(key: str, mod_name: str, rel_path: str):
@@ -228,6 +270,105 @@ def sm89_fp8_lm_head_forward(
         out.copy_(res)
         return out
     return res
+
+
+@torch.no_grad()
+def prepare_sm89_int8_cs_lm_head(lm_head: nn.Module) -> bool:
+    """Prepare shared Per-Channel INT8 + Cauchy-Schwarz metadata for lm_head (V24-1).
+
+    Keeps BF16 lm_head.weight untouched (Target 100% Bit-Exact via CS pruning on
+    Greedy & exact BF16 fallback on Non-Greedy/Logprobs/Grammar; Draft uses the
+    exact same 509 MB INT8 weight via zero-spill fused Top-K without writing
+    intermediate logits to DRAM!). Net VRAM overhead vs v2.3.0 FP8 draft: +4 MB.
+    """
+    fl = get_fast_logits_ext()
+    if fl is None or not hasattr(fl, "int8_cs_exact_argmax"):
+        return False
+    w = getattr(lm_head, "weight", None)
+    if (
+        w is None
+        or not w.is_cuda
+        or w.dtype != torch.bfloat16
+        or w.dim() != 2
+        or w.shape[0] < 32
+        or w.shape[1] != 2048
+    ):
+        return False
+
+    if not torch.cuda.is_current_stream_capturing():
+        fl.init_scratch()
+
+    n_rows, k_cols = w.shape
+    dev = w.device
+    w_i8 = torch.empty((n_rows, k_cols), device=dev, dtype=torch.int8)
+    w_meta = torch.empty((n_rows, 4), device=dev, dtype=torch.float32)
+    chunk_rows = 16384
+    for start in range(0, n_rows, chunk_rows):
+        end = min(n_rows, start + chunk_rows)
+        wf = w.data[start:end].float()
+        sw = (wf.abs().amax(dim=1) / 127.0).clamp(min=1e-12)
+        qi = (wf / sw[:, None]).round().clamp(-127, 127).to(torch.int8)
+        wh = qi.float() * sw[:, None]
+        w_i8[start:end] = qi
+        w_meta[start:end, 0] = sw
+        w_meta[start:end, 1] = (wf - wh).norm(dim=1)
+        w_meta[start:end, 2] = wh.norm(dim=1)
+        w_meta[start:end, 3] = 0.0
+
+    lm_head._sm89_cs_i8_w = w_i8.contiguous()
+    lm_head._sm89_cs_meta = w_meta.contiguous()
+    logger.info(
+        "[SM89-V24-1] Prepared shared Per-Channel INT8 + Cauchy-Schwarz lm_head "
+        "(shape=%s, %.1f MB INT8 + %.1f MB CS meta; Target 100%% Bit-Exact, Draft Fused Top-K).",
+        tuple(w_i8.shape),
+        w_i8.numel() / (1024 * 1024),
+        w_meta.numel() * 4 / (1024 * 1024),
+    )
+    return True
+
+
+def sm89_int8_cs_exact_argmax(
+    hidden: torch.Tensor,
+    lm_head: nn.Module,
+    softcap: float = 0.0,
+    num_org: Optional[int] = None,
+) -> torch.Tensor:
+    """100% Bit-Exact BF16 Target ArgMax via Cauchy-Schwarz INT8 pruning (V24-1)."""
+    hs = hidden if hidden.dim() == 2 else hidden.reshape(-1, hidden.shape[-1])
+    if hs.dtype != torch.bfloat16:
+        hs = hs.to(torch.bfloat16)
+    if not hs.is_contiguous():
+        hs = hs.contiguous()
+    w_i8 = lm_head._sm89_cs_i8_w
+    w_meta = lm_head._sm89_cs_meta
+    w_bf16 = lm_head.weight
+    if num_org is not None and num_org < w_i8.shape[0]:
+        w_i8 = w_i8[:num_org]
+        w_meta = w_meta[:num_org]
+        w_bf16 = w_bf16[:num_org]
+    return get_fast_logits_ext().int8_cs_exact_argmax(
+        hs, w_i8, w_meta, w_bf16, float(softcap or 0.0)
+    )
+
+
+def sm89_int8_lmhead_fused_topk(
+    hidden: torch.Tensor,
+    lm_head: nn.Module,
+    k: int,
+    num_org: Optional[int] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-spill fused INT8 lm_head + Top-K (no intermediate logits write, V24-1)."""
+    hs = hidden if hidden.dim() == 2 else hidden.reshape(-1, hidden.shape[-1])
+    if hs.dtype != torch.bfloat16:
+        hs = hs.to(torch.bfloat16)
+    if not hs.is_contiguous():
+        hs = hs.contiguous()
+    w_i8 = lm_head._sm89_cs_i8_w
+    w_meta = lm_head._sm89_cs_meta
+    if num_org is not None and num_org < w_i8.shape[0]:
+        w_i8 = w_i8[:num_org]
+        w_meta = w_meta[:num_org]
+    return get_fast_logits_ext().int8_fused_topk(hs, w_i8, w_meta, int(k))
 
 # Opt-2C pending [shared_out, shared_gate_w, consumed_flag] for FP8 MoE prefill
 _SM89_PENDING_SHARED_ADD = None

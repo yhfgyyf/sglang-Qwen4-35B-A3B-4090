@@ -1060,12 +1060,34 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             mixed_qkv = torch.cat((query, key, value), dim=-1)
 
-        attn_result = self.attn(
-            forward_batch,
-            mixed_qkv=mixed_qkv,
-            a=a,
-            b=b,
-        )
+        _fused_norm_done = [False]
+        if (
+            not use_fused_proj_conv
+            and use_strided_prefill_z
+            and z is not None
+            and z.dim() == 3
+            and getattr(self.norm, "activation", None) in ("silu", "swish")
+            and getattr(self.norm, "norm_before_gate", True)
+            and getattr(self.norm, "group_size", None) is None
+            and getattr(self.norm, "bias", None) is None
+        ):
+            attn_result = self.attn(
+                forward_batch,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                fused_norm_z=z,
+                fused_norm_weight=self.norm.weight,
+                fused_norm_eps=float(self.norm.eps),
+                fused_norm_done=_fused_norm_done,
+            )
+        else:
+            attn_result = self.attn(
+                forward_batch,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+            )
         if use_fused_proj_conv:
             if not isinstance(attn_result, tuple) or len(attn_result) != 2:
                 raise RuntimeError(
@@ -1087,6 +1109,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         # Add padding for DP-Attn
         if core_attn_out.shape != z_flat_shape:
+            _fused_norm_done[0] = False
             core_attn_out_pad = z.new_zeros(z_flat_shape)
             core_attn_out_pad[: core_attn_out.shape[0], :] = core_attn_out
             core_attn_out = core_attn_out_pad
@@ -1105,7 +1128,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             return self.out_proj(fp8)[0]
 
-        core_attn_out = self.norm(core_attn_out, z)
+        if not _fused_norm_done[0]:
+            core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = core_attn_out.reshape(
             *core_attn_out.shape[:-2],
