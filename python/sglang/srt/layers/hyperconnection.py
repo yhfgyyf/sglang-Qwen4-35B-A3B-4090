@@ -1,8 +1,8 @@
+import os
 from functools import lru_cache
 from typing import Optional
 
 import msgspec
-import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -34,6 +34,41 @@ def _get_sm89_p3_hc_ext():
     from sglang.srt.layers.sm89_qwen4_ext import load_sm89_ext
     _SM89_P3_HC_EXT = load_sm89_ext("p3")
     return _SM89_P3_HC_EXT
+
+
+class _SM89PreGates:
+    __slots__ = ("gates",)
+
+    def __init__(self, gates: torch.Tensor):
+        self.gates = gates
+
+
+class _SM89HCPrepared:
+    __slots__ = ("normed", "gates", "mixed")
+
+    def __init__(
+        self,
+        normed: Optional[torch.Tensor] = None,
+        gates: Optional[_SM89PreGates] = None,
+        mixed: Optional[torch.Tensor] = None,
+    ):
+        self.normed = normed
+        self.gates = gates
+        self.mixed = mixed
+
+
+_SM89_HC_L2_SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_sm89_hc_l2_scratch(device: torch.device, slice_m: int = 2048):
+    key = device.index if device.index is not None else 0
+    bufs = _SM89_HC_L2_SCRATCH.get(key)
+    if bufs is None or bufs[0].shape[0] < slice_m:
+        s_norm = torch.empty((slice_m, 8192), device=device, dtype=torch.bfloat16)
+        s_h = torch.empty((slice_m, 256), device=device, dtype=torch.bfloat16)
+        bufs = (s_norm, s_h)
+        _SM89_HC_L2_SCRATCH[key] = bufs
+    return bufs
 
 
 @lru_cache(None)
@@ -310,6 +345,20 @@ class GatedResidual(nn.Module):
             )
             return mixed_input, (hyper_input, hyper_input, None)
 
+        _sm89_pre_gates = None
+        if isinstance(normalized_input, _SM89HCPrepared):
+            if (
+                normalized_input.mixed is not None
+                and normalized_input.mixed.shape[0] == hyper_input.shape[0]
+            ):
+                return normalized_input.mixed, (
+                    hyper_input,
+                    normalized_input.normed,
+                    normalized_input.gates,
+                )
+            _sm89_pre_gates = normalized_input.gates
+            normalized_input = normalized_input.normed
+
         if normalized_input is not None:
             assert self.config.hc_per_branch_norm
             assert normalized_input.shape == hyper_input.shape
@@ -438,7 +487,7 @@ class GatedResidual(nn.Module):
                 mixed_input = get_p5_hc_ext().hc_mix_up_fuse_fp8_prefill(
                     _h, self._sm89_w_up_fp8, self._sm89_ws_up, _xn
                 )
-        # SM89-HC-DEC-V6: 256-CTA single-launch persistent Swap-AB TC for M<=16 (1.09-3.08x!)
+        # SM89-HC-DEC-V6: 256-CTA single-launch persistent Swap-AB TC for M<=16 (1.09-2.50x!)
         elif (
             os.environ.get("SGLANG_QWEN4_SM89_HC_DEC_V6", "0") == "1"
             and self.hc_count == 4
@@ -451,6 +500,9 @@ class GatedResidual(nn.Module):
             and self.input_mix_weight_up.weight.dtype == torch.bfloat16
             and (p2f_ext := __import__("sglang.srt.layers.sm89_qwen4_p5_helpers", fromlist=["get_p2_final_ext"]).get_p2_final_ext()) is not None
         ):
+            if not getattr(p2f_ext, "_sm89_hc_v6_logged", False):
+                p2f_ext._sm89_hc_v6_logged = True
+                print(f"[SM89-P2] HC Mix 256-CTA persistent v6 active! M={hyper_input_normed.shape[0]}", flush=True)
             mixed_input = p2f_ext.hc_mix_tc_v6(
                 hyper_input_normed,
                 self.input_mix_weight_down.weight,
@@ -533,6 +585,8 @@ class GatedResidual(nn.Module):
                     hyper_input_normed, self.block_inject_weight.weight
                 )
             hyper_input_normed.record_stream(stream)
+        if partials is None and _sm89_pre_gates is not None:
+            partials = _sm89_pre_gates
         return mixed_input, (hyper_input, hyper_input_normed, partials)
 
     def combine_and_normalize(
@@ -540,6 +594,7 @@ class GatedResidual(nn.Module):
         block_output: torch.Tensor,
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
         next_norm: Optional[GroupedGemmaRMSNorm],
+        next_hc: Optional["GatedResidual"] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Return the residual and its next HC normalization explicitly.
 
@@ -547,6 +602,95 @@ class GatedResidual(nn.Module):
         Callers must only pass the norm when no PLE or other update intervenes.
         """
         hyper_input, hyper_input_normed, partials = residuals
+        _sm89_cur_gates = None
+        if isinstance(partials, _SM89PreGates):
+            _sm89_cur_gates = partials.gates
+            partials = None
+        if (
+            partials is None
+            and self.hc_count == 4
+            and self.hidden_size == 2048
+            and block_output.is_cuda
+            and block_output.dtype == torch.bfloat16
+            and hyper_input.dtype == torch.bfloat16
+            and (hyper_input_normed is None or hyper_input_normed.dtype == torch.bfloat16)
+            and self.block_inject_weight.weight.dtype == torch.bfloat16
+            and (
+                next_norm is None
+                or (
+                    next_norm.group_size == self.hidden_size
+                    and next_norm.weight.dtype == torch.bfloat16
+                )
+            )
+            and not getattr(self, "_sm89_hc_fp8_ready", False)
+            and os.environ.get("SGLANG_QWEN4_SM89_HC_OPT2A", "1") == "1"
+            and (sm89_ext := _get_sm89_p3_hc_ext()) is not None
+            and hasattr(sm89_ext, "sm89_hc_combine_and_norm_v2")
+        ):
+            _m = block_output.shape[0]
+            _nw = next_norm.weight.contiguous() if next_norm is not None else None
+            _eps = float(next_norm.variance_epsilon) if next_norm is not None else 1e-6
+            _next_wi = (
+                next_hc.block_inject_weight.weight.contiguous()
+                if (
+                    next_norm is not None
+                    and next_hc is not None
+                    and hasattr(next_hc, "block_inject_weight")
+                    and next_hc.block_inject_weight.weight.dtype == torch.bfloat16
+                )
+                else None
+            )
+            # Opt-2A Path 1 (Prefill M >= 2048): L2-resident S=2048 fused combine+norm+next_gates+next_mix!
+            if (
+                _m >= 2048
+                and _nw is not None
+                and next_hc is not None
+                and hasattr(next_hc, "input_mix_weight_down")
+                and hasattr(next_hc, "input_mix_weight_up")
+                and next_hc.hc_count == 4
+                and next_hc.hidden_size == 2048
+                and next_hc.config.hc_lowrank == 256
+                and next_hc.input_mix_weight_down.weight.dtype == torch.bfloat16
+                and next_hc.input_mix_weight_up.weight.dtype == torch.bfloat16
+                and not getattr(next_hc, "_sm89_hc_fp8_ready", False)
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                _ro, _mx, _ng = sm89_ext.sm89_hc_combine_norm_mix_sliced(
+                    block_output,
+                    hyper_input,
+                    hyper_input_normed if _sm89_cur_gates is None else None,
+                    self.block_inject_weight.weight if _sm89_cur_gates is None else None,
+                    _sm89_cur_gates,
+                    _next_wi,
+                    _nw,
+                    next_hc.input_mix_weight_down.weight,
+                    next_hc.input_mix_weight_up.weight,
+                    _eps,
+                )
+                return _ro, _SM89HCPrepared(
+                    normed=None,
+                    gates=(_SM89PreGates(_ng) if _ng is not None else None),
+                    mixed=_mx,
+                )
+            # Opt-2A Path 2 (B=32 M=256 CUDA-Graph OR trailing PLE combine with pre-gates): Pregated NO-SLICE!
+            if _m >= 192 or _sm89_cur_gates is not None:
+                _bo_c = block_output if block_output.is_contiguous() else block_output.contiguous()
+                _hi_c = hyper_input if hyper_input.is_contiguous() else hyper_input.contiguous()
+                _nr_c = (
+                    (hyper_input_normed if hyper_input_normed.is_contiguous() else hyper_input_normed.contiguous())
+                    if (_sm89_cur_gates is None and hyper_input_normed is not None)
+                    else None
+                )
+                _wi_c = self.block_inject_weight.weight.contiguous() if _sm89_cur_gates is None else None
+                _ro, _no, _ng = sm89_ext.sm89_hc_combine_and_norm_v2(
+                    _bo_c, _hi_c, _nr_c, _wi_c, _sm89_cur_gates, _next_wi, _nw, _eps, None, None, None, False
+                )
+                if _nw is None:
+                    return _ro, None
+                if _ng is not None:
+                    return _ro, _SM89HCPrepared(normed=_no, gates=_SM89PreGates(_ng), mixed=None)
+                return _ro, _no
+
         if (
             partials is None
             and self.hc_count == 4
@@ -623,6 +767,16 @@ class GatedResidual(nn.Module):
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
+        if isinstance(partials, _SM89PreGates):
+            sm89_ext = _get_sm89_p3_hc_ext()
+            if sm89_ext is not None and hasattr(sm89_ext, "sm89_hc_combine_and_norm_v2"):
+                _bo_c = block_output if block_output.is_contiguous() else block_output.contiguous()
+                _hi_c = hyper_input if hyper_input.is_contiguous() else hyper_input.contiguous()
+                _ro, _, _ = sm89_ext.sm89_hc_combine_and_norm_v2(
+                    _bo_c, _hi_c, None, None, partials.gates, None, None, 1e-6, None, None, None, False
+                )
+                return _ro
+            partials = None
         if partials is not None:
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply,

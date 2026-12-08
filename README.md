@@ -7,24 +7,26 @@
 
 **English** | **[中文](README_zh.md)**
 
-Extreme-performance fork of [**SGLang**](https://github.com/sgl-project/sglang) (day-0 Qwen4 commit `b69214f35`) built for serving **`Qwen4-35B-A3B-NVFP4`** and **`Qwen4-35B-A3B-FP8`** (text + native BF16 multimodal vision, **zero online target-weight quantization**) on a **single RTX 4090 48GB (`sm_89`)** with full 256-expert GPU residency, 18 custom zero-spill SM89 CUDA extensions (including L2-pinned NVFP4 MoE slab reduction, Zero-SMEM-H0 ReplaySSM v8 + lazy circular folding, 1-pass BF16 Softcap-ArgMax/Top-K, and single-barrier HC Mix v7), **`FI-SM89-Opt`** FlashInfer SM89 GDN kernels, **DFlash2-FP8** speculative decoding, and native **NVFP4 + QSA + Mamba Unified Radix Prefix Cache & Memory HiCache (`2.23M` Pure-VRAM GDDR6X KV on NVFP4 / `644K` GPU & `2.57M` L1+L2 on FP8)**.
+Extreme-performance fork of [**SGLang**](https://github.com/sgl-project/sglang) (day-0 Qwen4 commit `b69214f35`) built for serving **`Qwen4-35B-A3B-NVFP4`** and **`Qwen4-35B-A3B-FP8`** (text + native BF16 multimodal vision, **100% lossless target weights & native BF16 target `lm_head`**) on a **single RTX 4090 48GB (`sm_89`)** with full 256-expert GPU residency, 18 custom zero-spill SM89 CUDA extensions (including **`v2.3.0` Roofline optimizations**: single-call C++ `S=2048` L2-sliced HyperConnection fusion, zero-copy strided GDN Conv1d+QKV Split, NVFP4 & FP8 MoE Shared-Expert Gate+Epilogue fusion, Tensor-Core ReplaySSM Commit + Dual Conv Scatter, L2-pinned NVFP4 MoE slab reduction, 1-pass BF16 Softcap-ArgMax/Top-K, and **Target-lossless Draft-only FP8 `lm_head`**), **`FI-SM89-Opt`** FlashInfer SM89 GDN kernels, **DFlash2-FP8** speculative decoding, and native **NVFP4 + QSA + Mamba Unified Radix Prefix Cache & Memory HiCache**.
 
 ---
 
-## Measured Performance (Single RTX 4090 48GB, Native Checkpoint Weights)
+## Measured Performance (Single RTX 4090 48GB, `v2.3.0` + Draft-Only FP8 `lm_head`)
 
-| Workload | Baseline SGLang (FP8) | **This Repo — FP8 (`v2.2.0`)** | **This Repo — NVFP4 (`v2.2.0`)** | Speedup vs Baseline |
+> Target model weights and target `lm_head` stay **100% native BF16 / checkpoint-native** (`SGLANG_QWEN4_FP8_LM_HEAD=draft` by default caches a `0.49 GB` Per-Channel MSE FP8 copy solely for the DFlash2 draft head, saving `0.48–0.54 ms/step` with `-0.48 pp` draft hit-rate delta across 14.1K tokens; set `SGLANG_QWEN4_FP8_LM_HEAD=0` to revert draft to BF16).
+
+| Workload | Baseline SGLang (FP8) | **This Repo — FP8 (`v2.3.0`)** | **This Repo — NVFP4 (`v2.3.0`)** | Speedup vs Baseline |
 |---|---:|---:|---:|---:|
-| **Target + Draft VRAM** | `37.8 GB` (paged) | `36.92 + 0.88 GB` (full GPU) | **`23.84 + 0.88 GB`** (`-13.08 GB`) | **Zero swap** |
-| **Pure-VRAM KV / Concurrency** | `1.05M` (expert swap) | `643,648` GPU (`2.57M` HiCache) / `B=10` | **`2,227,072` Pure-VRAM** / **`B=32`** (`128` Mamba, `L=32` ring) | **3.46× GPU VRAM KV / 3.2× conc** |
-| **Cold Prefill (25K–80.1K)** | `1,950 tok/s` | **`23,646 – 25,202 tok/s`** (`23,803` @ 80.1K, `24,355` @ 37K, `23,709` @ 61.5K, `22,512` B=4×6K) | **`23,722 – 25,332 tok/s`** (`23,858` @ 80.1K, `23,938` @ 37K, `23,722` @ 61.5K, `22,643` B=4×6K, **`25,332`** B=10×6.2K) | **12.2–13.0×** |
-| **Prefix Cache TTFT** (37K / 48.5K / 434K) | `~24.8 s` (48.5K cold) | **`47.5–76.9 ms`** L1 / **`70.1 ms`** L2; **`212.9 ms`** (434K) | **`56.7 ms`** B=1 / **`135.8 ms`** B=10 (37K, up to `2.23M` Pure-VRAM) | **36–113× vs cold** |
-| **Single-Conc Decode (`B=1`, Standard)** | `33.5 tok/s` | Math **`489.3`**, CN+Code **`409.0`**, EN **`205.8`** (**`12.5 ms/step`**) | Math **`556–601.6`**, CN+Code **`466.6`**, EN **`249.0`** (**`10.7–11.2 ms/step`**) | **7.4–18.0×** |
-| **Single-Conc Decode (`B=1`, High-Spec 96%+)** | `33.5 tok/s` | Med **`590.8`** / Peak **`601.0 tok/s`** (`12.5–13.0 ms/step`) | Med **`688.9`** / Peak **`694.6 tok/s`** (`693.9` client peak, `11.2 ms/step`) | **17.9–20.7×** |
-| **10-Conc Decode (`B=10`, Unshared EN/Code)** | `~123 tok/s` | **`24.2–25.1 ms/step`** (EN **`930.2`**, Coding **`993.1`** wall / **`1,145.2` peak**) | **`17.9–19.4 ms/step`** (EN **`1,157`**, Coding **`1,294.8`** wall / **`1,366.6` peak**) | **8.1–11.1×** |
-| **10-Conc Decode (`B=10`, High-Spec 96–97%)** | `~123 tok/s` | Pure Dec **`3,494`** / Peak **`3,747.4 tok/s`** (Wall `2,779`) | Pure Dec **`4,148`** / Peak **`4,315.6 tok/s`** (`17.87 ms/step`, Wall `3,068–3,387`) | **Up to 35.1×** |
-| **High-Conc Decode (`B=24 / B=32`, Unshared)** | OOM / swap | VRAM cap `B=10` | `B=24`: Coding **`2,338.7`** (`2,149` EN, **`24.5 ms/step`**); `B=32`: Coding **`2,732.1`** (`2,577` EN, **`27.8–28.2 ms/step`**, peak **`2,995.9`**) | **Up to 24.4×** |
-| **High-Conc Decode (`B=24 / B=32`, High-Spec 96–98%)** | OOM / swap | VRAM cap `B=10` | `B=24`: Pure Dec **`6,482`** / Peak **`7,677.8 tok/s`** (`24.1 ms/step`, Wall `6,192`); `B=32`: Pure Dec **`7,554`** / Peak **`9,266.9 tok/s`** (`8,707` shared / `9,048–9,267` unique, **`27.0–28.3 ms/step`**, Wall `7,157`) | **Up to 75.3×** |
+| **Target + Draft VRAM** | `37.8 GB` (paged) | `37.38 + 0.90 GB` (full GPU, incl. `0.49 GB` draft FP8 head) | **`24.31 + 0.90 GB`** (`-13.07 GB`, full GPU) | **Zero swap** |
+| **GPU VRAM KV / Concurrency** | `1.05M` (expert swap) | `563,968` GPU (`2.26M` HiCache 3×) / `B=10` *(or `644K` @ `LM_HEAD=0`)* | **`~2.14M` Pure-VRAM** (`0.91`) / `1.65M` GPU + `4.13M` HiCache (`0.85`) / **`B=32`** | **Up to 3.8× KV / 3.2× conc** |
+| **Cold Prefill (25K–80.1K)** | `1,950 tok/s` | **`25,875 – 28,053 tok/s`** (`25,999` @ 80.1K, `26,620` @ 37K, `25,992` @ 61.5K, `25,875` @ 25.1K, `24,495` B=4×6K, **`28,053`** B=10×6.2K) | **`26,134 – 28,079 tok/s`** (`26,439` @ 37K, `26,398` @ 25.1K, `26,134` @ 61.5K, `24,887` B=4×6K, **`28,079`** B=10×6.2K) | **13.3–14.4×** |
+| **Prefix Cache TTFT** (37K / 434K) | `~24.8 s` (48.5K cold) | **`67.8–83.0 ms`** B=1 / **`210 ms`** B=10; **`212.9 ms`** (434K) | **`61.2–71.0 ms`** B=1 / **`122.4 ms`** B=10 (37K) | **36–113× vs cold** |
+| **Single-Conc Decode (`B=1`, Standard)** | `33.5 tok/s` | Math **`477.0`**, CN+Code **`402.6`**, EN **`223.0`** (**`12.5 ms/step`**) | Math **`586.6`**, CN+Code **`569.2`**, EN **`244.3`** (**`10.4–10.6 ms/step`**) | **7.3–17.5×** |
+| **Single-Conc Decode (`B=1`, High-Spec 90–95%)** | `33.5 tok/s` | Med **`611.0`** / Peak **`616.4 tok/s`** (`12.5 ms/step`, `7.28/8` acc) | Med **`734.7`** / Peak **`749.9 tok/s`** (`737.1` client peak, **`10.0–10.6 ms/step`**, `7.66/8` acc) | **18.4–22.4×** |
+| **10-Conc Decode (`B=10`, Unshared EN/Code)** | `~123 tok/s` | **`20.4–24.1 ms/step`** (Coding **`937.5`** wall / `110.3/req`) | **`16.3–18.8 ms/step`** (EN **`1,206`**, Coding **`1,269.8`** wall / **`145.2/req`**) | **7.6–10.3×** |
+| **10-Conc Decode (`B=10`, High-Spec 96–97%)** | `~123 tok/s` | Pure Dec **`3,651`** / Peak **`3,792.4 tok/s`** (`20.4 ms/step` min, Wall **`2,879–2,978`**) | Pure Dec **`4,417`** / Peak **`4,801.9 tok/s`** (**`16.29 ms/step` min**, Wall **`3,343–3,561`**) | **Up to 39.0×** |
+| **High-Conc Decode (`B=24 / B=32`, Unshared)** | OOM / swap | VRAM cap `B=10` | `B=24`: Coding **`2,347.2`** (`114.2/req`, `2,148` EN); `B=32`: Coding **`2,813.8`** (`101.0/req`, **`26.9 ms/step` min**, peak **`3,089.5`**) | **Up to 25.1×** |
+| **High-Conc Decode (`B=24 / B=32`, High-Spec 96–97%)** | OOM / swap | VRAM cap `B=10` | `B=24`: Pure Dec **`6,903`** / Peak **`8,068.5 tok/s`** (**`22.9 ms/step` min**, Wall **`6,657`**); `B=32`: Pure Dec **`7,968`** / Peak **`9,435.4 tok/s`** (`9,343` shared / `9,435` unique, **`26.4 ms/step` min**, Wall **`7,637`**) | **Up to 76.7×** |
 
 ---
 
@@ -76,10 +78,10 @@ pip install torch triton sglang-kernel transformers
 
 # 2. Install latest FlashInfer (0.7.6.post1, pulls nvidia-cutlass-dsl>=4.8.0 & apache-tvm-ffi for FI-SM89-Opt)
 #    Install either from our Release mirror or directly from PyPI (`pip install -U flashinfer-python==0.7.6.post1`):
-pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.2.0/flashinfer_python-0.7.6.post1-py3-none-any.whl
+pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.3.0/flashinfer_python-0.7.6.post1-py3-none-any.whl
 
-# 3. Install prebuilt sglang-qwen4-4090 v2.2.0 wheel (Python 3.12 + CUDA 13.0; bundles all 18 SM89 .so kernels + sm89_fi_gdn + auto-JIT fallback)
-pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.2.0/sglang_qwen4_4090_cu130-2.2.0-cp312-cp312-linux_x86_64.whl
+# 3. Install prebuilt sglang-qwen4-4090 v2.3.0 wheel (Python 3.12 + CUDA 13.0; bundles all 18 SM89 .so kernels + sm89_fi_gdn + auto-JIT fallback)
+pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.3.0/sglang_qwen4_4090_cu130-2.3.0-cp312-cp312-linux_x86_64.whl
 ```
 
 ### Option B: Install from Source
@@ -109,9 +111,9 @@ Both `sglang-qwen4-4090` and `scripts/launch_server.sh` **auto-detect NVFP4 vs F
 | Dimension | **NVFP4: Pure-VRAM High-Conc (Recommended)** | **FP8: Memory HiCache (Default for FP8)** | **FP8: Lazy-Pinned Host UVA** |
 |---|---|---|---|
 | **Max Concurrency / Mamba Slots** | **`B=32`** / **`128`** GPU Mamba slots | `B=10` / `48` GPU + `145` RAM Mamba slots | `B=10` / `48` GPU (or `10` w/o Radix) |
-| **Pure-VRAM GPU KV Capacity** | **`2,227,072` tokens** (`12.0 GB` GDDR6X VRAM!) | `643,648` tokens (`3.46 GB` VRAM) | `~610K–816K` GPU hot + `1.05M` UVA |
-| **Total KV / Prefix Capacity** | **`2.23M` Pure-VRAM** (add `--hicache-ratio 2.0` for `~6.7M`) | **`2.57M`** (`644K` GPU L1 + `1.93M` RAM L2) | **`~1.66M–1.86M`** (`1M` single-req / `10×105K` unshared) |
-| **Prefill / Decode Speed** | **`23.7–25.3K`** prefill, **`11.2 ms`** B=1 (**`695`** high-spec), **`17.9–19.4 ms`** B=10 (**`4,316`** high-spec), B=32 **`2,732`** code / **`9,267`** high-spec peak | **`23.6–25.2K`** prefill, **`12.5 ms`** B=1 (**`601`** high-spec), **`24.2–25.1 ms`** B=10 (**`1,145`** code / **`3,747`** high-spec) | Hot at FP8 VRAM speed, cold UVA over PCIe; `0 B` boot RAM |
+| **Pure-VRAM GPU KV Capacity** | **`~2.14M` tokens** (`0.91`, or `1.65M` GPU + `4.13M` HiCache @ `0.85`) | `563,968` tokens (`3.02 GB` VRAM; `644K` w/ `LM_HEAD=0`) | `~550K–780K` GPU hot + `1.05M` UVA |
+| **Total KV / Prefix Capacity** | **`~2.14M` Pure-VRAM** (add `--hicache-ratio 1.5` for `4.1M+`) | **`2.26M`** (`564K` GPU L1 + `1.69M` RAM L2) | **`~1.6M–1.8M`** (`1M` single-req / `10×105K` unshared) |
+| **Prefill / Decode Speed** | **`26.1–28.1K`** prefill, **`10.4 ms`** B=1 (**`750`** high-spec), **`16.3–18.8 ms`** B=10 (**`4,802`** high-spec), B=32 **`2,814`** code / **`9,435`** high-spec peak | **`25.9–28.1K`** prefill, **`12.5 ms`** B=1 (**`616`** high-spec), **`20.4–24.1 ms`** B=10 (**`3,792`** high-spec) | Hot at FP8 VRAM speed, cold UVA over PCIe; `0 B` boot RAM |
 
 ### Mode 1: `Qwen4-35B-A3B-NVFP4` — Pure-VRAM High-Concurrency (`B=32`, `2.29M` GPU KV)
 

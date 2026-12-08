@@ -48,6 +48,7 @@ EXTENSION_SPECS: Dict[str, tuple[str, str, Optional[str]]] = {
 }
 
 _EXTRA_LDFLAGS: Dict[str, list[str]] = {
+    "p3": ["-lcublasLt"],
     "p8_bf16": ["-lcublasLt"],
     "bf16_lt_v2": ["-lcublasLt", "-lcublas"],
 }
@@ -156,6 +157,8 @@ def load_sm89_ext(key: str, *, allow_jit: bool = True, init_scratch: bool = True
                         mod.init_scratch()
                     if hasattr(mod, "init_decode_tc_scratch"):
                         mod.init_decode_tc_scratch()
+                    if hasattr(mod, "init_commit_scratch"):
+                        mod.init_commit_scratch()
                 _EXT_CACHE[key] = mod
                 return mod
             except OSError as exc:
@@ -175,6 +178,8 @@ def load_sm89_ext(key: str, *, allow_jit: bool = True, init_scratch: bool = True
                     mod.init_scratch()
                 if hasattr(mod, "init_decode_tc_scratch"):
                     mod.init_decode_tc_scratch()
+                if hasattr(mod, "init_commit_scratch"):
+                    mod.init_commit_scratch()
             _EXT_CACHE[key] = mod
             return mod
         except Exception as exc:

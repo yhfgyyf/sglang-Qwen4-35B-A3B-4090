@@ -39,6 +39,7 @@ mask, so this kernel is valid only for linear draft chains
 
 from __future__ import annotations
 
+import os
 import torch
 import triton
 import triton.language as tl
@@ -1416,6 +1417,34 @@ def commit_gdn_replayssm_spec(
     )
 
 
+
+_SM89_REPLAYSSM_COMMIT_EXT = None
+_SM89_REPLAYSSM_COMMIT_READY = False
+
+
+def _get_sm89_replayssm_commit_ext():
+    global _SM89_REPLAYSSM_COMMIT_EXT, _SM89_REPLAYSSM_COMMIT_READY
+    if os.environ.get("SGLANG_QWEN4_SM89_REPLAYSSM_COMMIT", "1") != "1":
+        return None
+    if _SM89_REPLAYSSM_COMMIT_READY:
+        return _SM89_REPLAYSSM_COMMIT_EXT
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
+        _SM89_REPLAYSSM_COMMIT_READY = True
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    try:
+        from sglang.srt.layers.sm89_qwen4_p5_helpers import get_replayssm_ext
+        ext = get_replayssm_ext()
+        if ext is not None and hasattr(ext, "commit_gdn_replayssm_circular_sm89"):
+            ext.init_commit_scratch()
+            _SM89_REPLAYSSM_COMMIT_EXT = ext
+    except Exception:
+        _SM89_REPLAYSSM_COMMIT_EXT = None
+    _SM89_REPLAYSSM_COMMIT_READY = True
+    return _SM89_REPLAYSSM_COMMIT_EXT
+
+
 def commit_gdn_replayssm_circular(
     *,
     checkpoint_state: torch.Tensor,
@@ -1446,6 +1475,51 @@ def commit_gdn_replayssm_circular(
     max_cache_len = d_cache.shape[-2]
     B = state_batch_indices.shape[0]
     has_residual = d_residual_cache is not None and k_residual_cache is not None
+    # SM89 v2.3 0-spill Tensor-Core commit fold + fused prescan/finish
+    if (
+        0 < B <= 1024
+        and V == 128
+        and K == 128
+        and max_cache_len <= 32
+        and (max_cache_len & (max_cache_len - 1)) == 0
+        and checkpoint_state.is_cuda
+        and checkpoint_state.dtype == torch.bfloat16
+        and d_cache.dtype == torch.bfloat16
+        and k_cache.dtype == torch.bfloat16
+        and g_cache.dtype == torch.float32
+        and (not has_residual or (d_residual_cache.dtype == torch.bfloat16 and k_residual_cache.dtype == torch.bfloat16))
+        and checkpoint_state.stride(-1) == 1
+        and checkpoint_state.stride(-2) == K
+        and checkpoint_state.stride(-3) == V * K
+        and d_cache.stride(-1) == 1
+        and d_cache.stride(-2) == V
+        and d_cache.stride(-3) == max_cache_len * V
+        and k_cache.stride(-1) == 1
+        and k_cache.stride(-2) == K
+        and k_cache.stride(-3) == max_cache_len * K
+        and g_cache.stride(-1) == 1
+        and g_cache.stride(-2) == max_cache_len
+    ):
+        _ext = _get_sm89_replayssm_commit_ext()
+        if _ext is not None:
+            _ext.commit_gdn_replayssm_circular_sm89(
+                checkpoint_state,
+                d_cache,
+                k_cache,
+                g_cache,
+                d_residual_cache if has_residual else None,
+                k_residual_cache if has_residual else None,
+                state_batch_indices,
+                replay_indices,
+                write_pos,
+                cache_base,
+                is_flush,
+                accept_lens,
+                mamba_track_indices,
+                mamba_steps_to_track,
+                int(null_block_id),
+            )
+            return
     d_residual_buf = d_residual_cache if has_residual else d_cache
     k_residual_buf = k_residual_cache if has_residual else k_cache
     BV = min(triton.next_power_of_2(V), 64)
@@ -1589,21 +1663,45 @@ def commit_gdn_replayssm_after_verify(
         null_block_id=null_block_id,
     )
     # Roll back the active conv state and snapshot its interval-crossing window.
+    _sm89_ext = _get_sm89_replayssm_commit_ext()
     for conv_states, intermediate_conv_window in zip(
         spec_state.conv, spec_state.intermediate_conv_window
     ):
-        fused_conv_window_scatter_with_mask(
-            conv_states,
-            intermediate_conv_window,
-            state_batch_indices,
-            last_correct_step_indices,
-            src_indices_raw,
-        )
-        if mamba_track_indices is not None:
+        if (
+            _sm89_ext is not None
+            and hasattr(_sm89_ext, "conv_window_scatter_dual_sm89")
+            and conv_states.is_cuda
+            and conv_states.dtype == torch.bfloat16
+            and intermediate_conv_window.dtype == torch.bfloat16
+            and conv_states.ndim == 4
+            and intermediate_conv_window.ndim == 5
+            and conv_states.shape[3] == 3
+            and conv_states.stride(3) == 1
+            and conv_states.stride(2) == 3
+            and intermediate_conv_window.stride(4) == 1
+        ):
+            _sm89_ext.conv_window_scatter_dual_sm89(
+                conv_states,
+                intermediate_conv_window,
+                state_batch_indices,
+                last_correct_step_indices,
+                mamba_track_indices if mamba_track_indices is not None else None,
+                mamba_steps_to_track if mamba_track_indices is not None else None,
+                src_indices_raw,
+            )
+        else:
             fused_conv_window_scatter_with_mask(
                 conv_states,
                 intermediate_conv_window,
-                mamba_track_indices,
-                mamba_steps_to_track,
+                state_batch_indices,
+                last_correct_step_indices,
                 src_indices_raw,
             )
+            if mamba_track_indices is not None:
+                fused_conv_window_scatter_with_mask(
+                    conv_states,
+                    intermediate_conv_window,
+                    mamba_track_indices,
+                    mamba_steps_to_track,
+                    src_indices_raw,
+                )

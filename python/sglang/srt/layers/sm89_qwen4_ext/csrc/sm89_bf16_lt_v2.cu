@@ -163,7 +163,13 @@ static const CachedPlan& get_plan(int64_t M, int64_t N, int64_t K) {
     // 3. Large Prefill M > 512 (4K / 8K chunks -> 91-95% TC!)
     else {
         if (N == 256 && K == 8192) {
-            if (M >= 6144) {
+            if (M <= 1536) {
+                cands.push_back({ 5, 20,  7, 8, 0, R_COMP}); // HC_down_1K L2-hot: 25.0us (200us/8K!)
+                cands.push_back({ 5, 20,  0, 8, 0, R_COMP});
+            } else if (M <= 2560) {
+                cands.push_back({ 5, 20,  7, 4, 0, R_COMP}); // HC_down_2K L2-hot: 42.8us (171us/8K!)
+                cands.push_back({ 5, 20,  0, 4, 0, R_COMP});
+            } else if (M >= 6144) {
                 cands.push_back({ 5, 20,  0, 2, 0, R_INPL}); // HC_down_8K: 174.9us (1.15x!)
                 cands.push_back({ 6, 20, 15, 2, 1, R_INPL});
             } else {

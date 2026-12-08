@@ -90,6 +90,87 @@ quant_a1_g128_vec8_k(const __nv_bfloat16* __restrict__ X, uint8_t* __restrict__ 
     if (lane16 == 0) A1_s[static_cast<int64_t>(row) * 16 + g] = sc;
 }
 
+// Opt-2C FP8 MoE: Quant A1 g128 + piggyback shared_expert_gate dot+sigmoid (0 extra X DRAM reads!)
+__global__ void __launch_bounds__(256)
+quant_a1_g128_vec8_with_gate_k(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ gate_w,
+    uint8_t* __restrict__ A1_q,
+    float* __restrict__ A1_s,
+    float* __restrict__ gate_out,
+    int M
+) {
+    const int row = blockIdx.x;
+    if (row >= M) return;
+    const int tid = threadIdx.x;
+    const int g = tid >> 4, lane16 = tid & 15;
+    const int off = g * 128 + lane16 * 8;
+    uint4 raw = *reinterpret_cast<const uint4*>(X + static_cast<int64_t>(row) * 2048 + off);
+    uint4 gw_raw = *reinterpret_cast<const uint4*>(gate_w + off);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gw_raw);
+    float2 f0 = __bfloat1622float2(b2[0]), f1 = __bfloat1622float2(b2[1]);
+    float2 f2 = __bfloat1622float2(b2[2]), f3 = __bfloat1622float2(b2[3]);
+    float2 w0 = __bfloat1622float2(g2[0]), w1 = __bfloat1622float2(g2[1]);
+    float2 w2 = __bfloat1622float2(g2[2]), w3 = __bfloat1622float2(g2[3]);
+    float dot = fmaf(f0.x, w0.x, fmaf(f0.y, w0.y, fmaf(f1.x, w1.x, fmaf(f1.y, w1.y,
+                fmaf(f2.x, w2.x, fmaf(f2.y, w2.y, fmaf(f3.x, w3.x, f3.y * w3.y)))))));
+    float am = fmaxf(
+        fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))),
+        fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y))));
+#pragma unroll
+    for (int d = 8; d > 0; d >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, d));
+    float sc = fmaxf(am, 1e-12f) / 448.0f;
+    float inv = 1.0f / sc;
+    uint32_t q0 = f32x4_to_e4m3x4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv);
+    uint32_t q1 = f32x4_to_e4m3x4(f2.x * inv, f2.y * inv, f3.x * inv, f3.y * inv);
+    *reinterpret_cast<uint2*>(A1_q + static_cast<int64_t>(row) * 2048 + off) = make_uint2(q0, q1);
+    if (lane16 == 0) A1_s[static_cast<int64_t>(row) * 16 + g] = sc;
+
+    // 256-thread dot reduction -> sigmoid(dot)
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, d);
+    __shared__ float s_dot[8];
+    if ((tid & 31) == 0) s_dot[tid >> 5] = dot;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = s_dot[0] + s_dot[1] + s_dot[2] + s_dot[3] + s_dot[4] + s_dot[5] + s_dot[6] + s_dot[7];
+        gate_out[row] = 1.0f / (1.0f + __expf(-tot));
+    }
+}
+
+__global__ void __launch_bounds__(256)
+compute_shared_gate_only_k(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ gate_w,
+    float* __restrict__ gate_out,
+    int M
+) {
+    const int row = blockIdx.x;
+    if (row >= M) return;
+    const int tid = threadIdx.x;
+    const int off = tid * 8;
+    uint4 raw = *reinterpret_cast<const uint4*>(X + static_cast<int64_t>(row) * 2048 + off);
+    uint4 gw_raw = *reinterpret_cast<const uint4*>(gate_w + off);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gw_raw);
+    float2 f0 = __bfloat1622float2(b2[0]), f1 = __bfloat1622float2(b2[1]);
+    float2 f2 = __bfloat1622float2(b2[2]), f3 = __bfloat1622float2(b2[3]);
+    float2 w0 = __bfloat1622float2(g2[0]), w1 = __bfloat1622float2(g2[1]);
+    float2 w2 = __bfloat1622float2(g2[2]), w3 = __bfloat1622float2(g2[3]);
+    float dot = fmaf(f0.x, w0.x, fmaf(f0.y, w0.y, fmaf(f1.x, w1.x, fmaf(f1.y, w1.y,
+                fmaf(f2.x, w2.x, fmaf(f2.y, w2.y, fmaf(f3.x, w3.x, f3.y * w3.y)))))));
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, d);
+    __shared__ float s_dot[8];
+    if ((tid & 31) == 0) s_dot[tid >> 5] = dot;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = s_dot[0] + s_dot[1] + s_dot[2] + s_dot[3] + s_dot[4] + s_dot[5] + s_dot[6] + s_dot[7];
+        gate_out[row] = 1.0f / (1.0f + __expf(-tot));
+    }
+}
+
 // GPU Sort
 __global__ void __launch_bounds__(256)
 moe_hist_k(const int32_t* __restrict__ topk_ids, int32_t* __restrict__ counts, int R, int E) {
@@ -782,11 +863,59 @@ f32_to_bf16_vec4_k(const float* __restrict__ in_f32, __nv_bfloat16* __restrict__
     __nv_bfloat162 b[2] = {__floats2bfloat162_rn(v.x, v.y), __floats2bfloat162_rn(v.z, v.w)};
     reinterpret_cast<uint2*>(out_bf16)[idx] = *reinterpret_cast<const uint2*>(b);
 }
+__global__ void __launch_bounds__(256)
+f16_to_bf16_vec8_add_shared_k(
+    const __half* __restrict__ in_f16,
+    const __nv_bfloat16* __restrict__ shared_out,
+    const float* __restrict__ gate_out,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int total_vec8
+) {
+    int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= total_vec8) return;
+    int row = idx >> 8; // 2048 / 8 = 256 vec8 per row
+    float g = __ldg(gate_out + row);
+    uint4 v = reinterpret_cast<const uint4*>(in_f16)[idx];
+    uint4 sv = reinterpret_cast<const uint4*>(shared_out)[idx];
+    const __half2* h2 = reinterpret_cast<const __half2*>(&v);
+    const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sv);
+    __nv_bfloat162 b[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 fm = __half22float2(h2[i]);
+        float2 fs = __bfloat1622float2(s2[i]);
+        b[i] = __floats2bfloat162_rn(fmaf(g, fs.x, fm.x), fmaf(g, fs.y, fm.y));
+    }
+    reinterpret_cast<uint4*>(out_bf16)[idx] = *reinterpret_cast<const uint4*>(b);
+}
+__global__ void __launch_bounds__(256)
+f32_to_bf16_vec4_add_shared_k(
+    const float* __restrict__ in_f32,
+    const __nv_bfloat16* __restrict__ shared_out,
+    const float* __restrict__ gate_out,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int total_vec4
+) {
+    int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= total_vec4) return;
+    int row = idx >> 9; // 2048 / 4 = 512 vec4 per row
+    float g = __ldg(gate_out + row);
+    float4 v = reinterpret_cast<const float4*>(in_f32)[idx];
+    uint2 sv = reinterpret_cast<const uint2*>(shared_out)[idx];
+    const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sv);
+    float2 fs0 = __bfloat1622float2(s2[0]);
+    float2 fs1 = __bfloat1622float2(s2[1]);
+    __nv_bfloat162 b[2] = {
+        __floats2bfloat162_rn(fmaf(g, fs0.x, v.x), fmaf(g, fs0.y, v.y)),
+        __floats2bfloat162_rn(fmaf(g, fs1.x, v.z), fmaf(g, fs1.y, v.w))
+    };
+    reinterpret_cast<uint2*>(out_bf16)[idx] = *reinterpret_cast<const uint2*>(b);
+}
 
 struct Scratch5 {
     int cap_M = 0, cap_post = 0;
     torch::Tensor counts, offsets, cursors, expert_ids, num_post_t, sorted_ids;
-    torch::Tensor a1_q, a1_s, a2_q, a2_s, out_buf;
+    torch::Tensor a1_q, a1_s, a2_q, a2_s, out_buf, gate_buf;
     void ensure(int M, int E, int topk, const torch::TensorOptions& opt) {
         int R = M * topk;
         int max_blocks = (R + 63) / 64 + E;
@@ -800,7 +929,7 @@ struct Scratch5 {
             sorted_ids = torch::empty({cap_post}, i32);
             a1_q = torch::empty({cap_M, 2048}, fp8); a1_s = torch::empty({cap_M, 16}, f32);
             a2_q = torch::empty({cap_post, 512}, fp8); a2_s = torch::empty({cap_post, 4}, f32);
-            out_buf = torch::empty({cap_M, 2048}, f32);
+            out_buf = torch::empty({cap_M, 2048}, f32); gate_buf = torch::empty({cap_M}, f32);
         }
     }
 };
@@ -811,7 +940,9 @@ torch::Tensor moe_prefill_fp8_v5(
     torch::Tensor hs, torch::Tensor w1, torch::Tensor w1_s, torch::Tensor w2, torch::Tensor w2_s,
     torch::Tensor topk_w, torch::Tensor topk_ids,
     c10::optional<torch::Tensor> pre_a1_q, c10::optional<torch::Tensor> pre_a1_s,
-    int epi_mode, int grid_mode
+    int epi_mode, int grid_mode,
+    c10::optional<torch::Tensor> shared_out = c10::nullopt,
+    c10::optional<torch::Tensor> shared_gate_w = c10::nullopt
 ) {
     if (!g_v5_init) {
         cudaFuncSetAttribute(w8a8_bk128_bm64_bn256_w13_v5_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 86016);
@@ -836,14 +967,34 @@ torch::Tensor moe_prefill_fp8_v5(
     moe_scatter_k<<<gs, 256, 0, stream>>>(topk_ids.data_ptr<int32_t>(), g_s5.offsets.data_ptr<int32_t>(),
         g_s5.cursors.data_ptr<int32_t>(), g_s5.sorted_ids.data_ptr<int32_t>(), R, E);
 
+    bool fuse_shared = shared_out.has_value() && shared_gate_w.has_value();
+    torch::Tensor sh_c, sgw_c;
+    if (fuse_shared) {
+        sh_c = shared_out->is_contiguous() ? *shared_out : shared_out->contiguous();
+        sgw_c = shared_gate_w->is_contiguous() ? *shared_gate_w : shared_gate_w->contiguous();
+    }
     const uint8_t* a1_q_ptr; const float* a1_s_ptr;
     if (pre_a1_q.has_value() && pre_a1_s.has_value()) {
         a1_q_ptr = reinterpret_cast<const uint8_t*>(pre_a1_q->data_ptr());
         a1_s_ptr = pre_a1_s->data_ptr<float>();
+        if (fuse_shared) {
+            compute_shared_gate_only_k<<<M, 256, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(hs.data_ptr()),
+                reinterpret_cast<const __nv_bfloat16*>(sgw_c.data_ptr()),
+                g_s5.gate_buf.data_ptr<float>(), M);
+        }
     } else {
-        quant_a1_g128_vec8_k<<<M, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(hs.data_ptr()),
-            reinterpret_cast<uint8_t*>(g_s5.a1_q.data_ptr()), g_s5.a1_s.data_ptr<float>(), M);
+        if (fuse_shared) {
+            quant_a1_g128_vec8_with_gate_k<<<M, 256, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(hs.data_ptr()),
+                reinterpret_cast<const __nv_bfloat16*>(sgw_c.data_ptr()),
+                reinterpret_cast<uint8_t*>(g_s5.a1_q.data_ptr()), g_s5.a1_s.data_ptr<float>(),
+                g_s5.gate_buf.data_ptr<float>(), M);
+        } else {
+            quant_a1_g128_vec8_k<<<M, 256, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(hs.data_ptr()),
+                reinterpret_cast<uint8_t*>(g_s5.a1_q.data_ptr()), g_s5.a1_s.data_ptr<float>(), M);
+        }
         a1_q_ptr = reinterpret_cast<const uint8_t*>(g_s5.a1_q.data_ptr());
         a1_s_ptr = g_s5.a1_s.data_ptr<float>();
     }
@@ -872,8 +1023,16 @@ torch::Tensor moe_prefill_fp8_v5(
                 g_s5.out_buf.data_ptr(), R, grid_mode);
         }
         int tv8 = (M * 2048) >> 3;
-        f16_to_bf16_vec8_k<<<(tv8 + 255) / 256, 256, 0, stream>>>(
-            reinterpret_cast<const __half*>(g_s5.out_buf.data_ptr()), reinterpret_cast<__nv_bfloat16*>(out_bf.data_ptr()), tv8);
+        if (fuse_shared) {
+            f16_to_bf16_vec8_add_shared_k<<<(tv8 + 255) / 256, 256, 0, stream>>>(
+                reinterpret_cast<const __half*>(g_s5.out_buf.data_ptr()),
+                reinterpret_cast<const __nv_bfloat16*>(sh_c.data_ptr()),
+                g_s5.gate_buf.data_ptr<float>(),
+                reinterpret_cast<__nv_bfloat16*>(out_bf.data_ptr()), tv8);
+        } else {
+            f16_to_bf16_vec8_k<<<(tv8 + 255) / 256, 256, 0, stream>>>(
+                reinterpret_cast<const __half*>(g_s5.out_buf.data_ptr()), reinterpret_cast<__nv_bfloat16*>(out_bf.data_ptr()), tv8);
+        }
     } else {
         cudaMemsetAsync(g_s5.out_buf.data_ptr(), 0, static_cast<size_t>(M) * 2048 * sizeof(float), stream);
         if (M > 4096) {
@@ -890,8 +1049,16 @@ torch::Tensor moe_prefill_fp8_v5(
                 g_s5.out_buf.data_ptr(), R, grid_mode);
         }
         int tv4 = (M * 2048) >> 2;
-        f32_to_bf16_vec4_k<<<(tv4 + 255) / 256, 256, 0, stream>>>(
-            g_s5.out_buf.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out_bf.data_ptr()), tv4);
+        if (fuse_shared) {
+            f32_to_bf16_vec4_add_shared_k<<<(tv4 + 255) / 256, 256, 0, stream>>>(
+                g_s5.out_buf.data_ptr<float>(),
+                reinterpret_cast<const __nv_bfloat16*>(sh_c.data_ptr()),
+                g_s5.gate_buf.data_ptr<float>(),
+                reinterpret_cast<__nv_bfloat16*>(out_bf.data_ptr()), tv4);
+        } else {
+            f32_to_bf16_vec4_k<<<(tv4 + 255) / 256, 256, 0, stream>>>(
+                g_s5.out_buf.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out_bf.data_ptr()), tv4);
+        }
     }
     return out_bf;
 }
@@ -911,5 +1078,10 @@ void init_scratch() {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("init_scratch", &sm89_fp8_moe_v5::init_scratch);
-    m.def("moe_prefill_fp8_v5", &sm89_fp8_moe_v5::moe_prefill_fp8_v5);
+    m.def("moe_prefill_fp8_v5", &sm89_fp8_moe_v5::moe_prefill_fp8_v5,
+          py::arg("hs"), py::arg("w1"), py::arg("w1_s"), py::arg("w2"), py::arg("w2_s"),
+          py::arg("topk_w"), py::arg("topk_ids"),
+          py::arg("pre_a1_q") = c10::nullopt, py::arg("pre_a1_s") = c10::nullopt,
+          py::arg("epi_mode") = 1, py::arg("grid_mode") = 0,
+          py::arg("shared_out") = c10::nullopt, py::arg("shared_gate_w") = c10::nullopt);
 }

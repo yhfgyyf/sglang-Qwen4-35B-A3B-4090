@@ -1557,6 +1557,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             ssm_states_contig = ssm_states
             state_cache_indices = cache_indices
 
+        _sm89_opt2b_done = False
+        _prefill_qk_normalized = False
+        _prefill_fused_gates = None
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
@@ -1586,13 +1589,70 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     mixed_qkv_to_track
                 )
 
-            mixed_qkv = self._convolve_prefill(
-                layer,
-                forward_batch,
-                mixed_qkv,
-                conv_states_contig,
-                state_cache_indices,
-            )
+            _qkv_dim_pre = layer.q_dim + layer.k_dim + layer.v_dim
+            if (
+                os.environ.get("SGLANG_QWEN4_SM89_GDN_CONV_SPLIT", "1") == "1"
+                and self.forward_metadata.conv_block_table is None
+                and not self._use_strided_target_verify_qkv
+                and mixed_qkv.is_cuda
+                and mixed_qkv.dtype == torch.bfloat16
+                and conv_states_contig.dtype == torch.bfloat16
+                and layer.conv_weights.dtype == torch.bfloat16
+                and layer.conv_weights.shape == (8192, 4)
+                and _qkv_dim_pre == 8192
+                and layer.num_q_heads == 16
+                and layer.num_k_heads == 16
+                and layer.num_v_heads == 32
+                and layer.head_q_dim == 128
+                and layer.head_k_dim == 128
+                and layer.head_v_dim == 128
+                and layer.activation in ("silu", "swish", None)
+                and (layer.bias is None or layer.bias.dtype == torch.bfloat16)
+            ):
+                from sglang.srt.layers.hyperconnection import _get_sm89_p3_hc_ext
+                _p3_ext = _get_sm89_p3_hc_ext()
+                if _p3_ext is not None and hasattr(_p3_ext, "sm89_conv1d_qkv_split_prefill"):
+                    _use_norm = (
+                        isinstance(self.kernel_dispatcher.extend_kernel, TritonGDNKernel)
+                        and os.environ.get("SGLANG_QWEN4_SM89_GDN_FUSED_NORM_SPLIT", "1") == "1"
+                    )
+                    _do_gate = (
+                        _use_norm
+                        and (not self.kernel_dispatcher.extend_kernel.defers_prefill_gates)
+                        and a is not None
+                        and b is not None
+                        and a.ndim == 2
+                        and b.shape == a.shape
+                        and a.shape[0] == mixed_qkv.shape[0]
+                        and a.shape[1] == layer.num_v_heads
+                    )
+                    query, key, value, _fg, _fbeta = _p3_ext.sm89_conv1d_qkv_split_prefill(
+                        mixed_qkv,
+                        layer.conv_weights,
+                        layer.bias,
+                        conv_states_contig,
+                        forward_batch.extend_prefix_lens > 0,
+                        state_cache_indices,
+                        self.forward_metadata.query_start_loc,
+                        layer.activation in ("silu", "swish"),
+                        _use_norm,
+                        layer.A_log if _do_gate else None,
+                        a if _do_gate else None,
+                        b if _do_gate else None,
+                        layer.dt_bias if _do_gate else None,
+                    )
+                    _prefill_qk_normalized = _use_norm
+                    _prefill_fused_gates = (_fg, _fbeta) if _do_gate else None
+                    _sm89_opt2b_done = True
+
+            if not _sm89_opt2b_done:
+                mixed_qkv = self._convolve_prefill(
+                    layer,
+                    forward_batch,
+                    mixed_qkv,
+                    conv_states_contig,
+                    state_cache_indices,
+                )
 
         actual_seq_len = mixed_qkv.shape[0]
         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
@@ -1604,9 +1664,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
             and not self._use_strided_target_verify_qkv
         )
-        _prefill_qk_normalized = False
-        _prefill_fused_gates = None
-        if (
+        if _sm89_opt2b_done:
+            pass
+        elif (
             (is_cuda() or is_hip() or is_xpu())
             and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
             and not self._use_strided_target_verify_qkv

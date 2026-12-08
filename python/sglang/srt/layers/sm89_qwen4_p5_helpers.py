@@ -228,3 +228,6 @@ def sm89_fp8_lm_head_forward(
         out.copy_(res)
         return out
     return res
+
+# Opt-2C pending [shared_out, shared_gate_w, consumed_flag] for FP8 MoE prefill
+_SM89_PENDING_SHARED_ADD = None

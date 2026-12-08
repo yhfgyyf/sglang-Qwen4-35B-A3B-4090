@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sglang-qwen4-4090-cu130"
-version = "2.2.0"
-description = "Extreme-performance SGLang fork for Qwen4-35B-A3B-NVFP4 & FP8 on single RTX 4090 48GB (18 zero-spill SM89 CUDA extensions, FP8 MoE Prefill/M>=80, NVFP4 MoE L2-pinned slab reduction, Real-Data cuBLASLt v2, 1-Pass BF16 Fast Logits, Zero-SMEM-H0 ReplaySSM v8 + Lazy Circular Fold, FI-SM89-Opt FlashInfer SM89 GDN, DFlash2-FP8, 2.23M Pure-VRAM KV / 2.57M HiCache)"
+version = "2.3.0"
+description = "Extreme-performance SGLang fork for Qwen4-35B-A3B-NVFP4 & FP8 on single RTX 4090 48GB (18 zero-spill SM89 CUDA extensions: C++ S=2048 L2-sliced HC fusion, zero-copy GDN Conv1d+QKV Split, NVFP4 & FP8 MoE Shared-Expert Epilogue fusion, Tensor-Core ReplaySSM Commit + Dual Conv Scatter, Target-lossless Draft-only FP8 lm_head, FI-SM89-Opt GDN, DFlash2-FP8; up to 28.1K prefill, 750 B=1, 4,802 B=10, 9,435 B=32 peak)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }

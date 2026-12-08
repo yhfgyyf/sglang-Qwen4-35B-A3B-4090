@@ -762,6 +762,583 @@ void gdn_replayssm_spec_circular_bf16(
 
 } // namespace sm89_replayssm_v8
 
+
+namespace sm89_replayssm_commit {
+
+struct ActiveCommitRow {
+    int64_t state_idx;
+    int64_t replay_idx;
+    int64_t track_idx;
+    int32_t n_history;
+    int32_t base;
+    int32_t track_len;
+    int8_t  fold_active;
+    int8_t  has_track;
+};
+
+struct CommitScratch {
+    int32_t n_active;
+    int32_t pad[3];
+    ActiveCommitRow rows[1024];
+};
+
+static CommitScratch* g_commit_scratch = nullptr;
+static CommitScratch* get_scratch() {
+    if (!g_commit_scratch) cudaMalloc(&g_commit_scratch, sizeof(CommitScratch));
+    return g_commit_scratch;
+}
+
+__device__ __forceinline__ int64_t load_idx(const void* ptr, int64_t off, bool is_i64) {
+    return is_i64 ? reinterpret_cast<const int64_t*>(ptr)[off]
+                  : static_cast<int64_t>(reinterpret_cast<const int32_t*>(ptr)[off]);
+}
+__device__ __forceinline__ uint4 ld_cs_v4(const void* ptr) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    return v;
+}
+__device__ __forceinline__ void st_cs_v4(void* ptr, uint4 v) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+}
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float& c0, float& c1, float& c2, float& c3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void ldmatrix_x2_trans(uint32_t& r0, uint32_t& r1, const void* smem) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(addr));
+}
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+
+__global__ void commit_prescan_and_finish_k(
+    CommitScratch* __restrict__ scratch,
+    const void* __restrict__ ssm_state_indices,
+    const void* __restrict__ replay_indices,
+    int32_t* __restrict__ write_pos,
+    int32_t* __restrict__ cache_base,
+    int8_t* __restrict__ is_flush,
+    const void* __restrict__ accept_lens,
+    const void* __restrict__ mamba_track_indices,
+    const void* __restrict__ mamba_steps_to_track,
+    int B, int max_cache_len, int null_block_id,
+    bool has_track_arg,
+    int64_t stride_idx, int64_t stride_ridx, int64_t stride_acc,
+    int64_t stride_track, int64_t stride_steps,
+    int64_t stride_wp, int64_t stride_cb, int64_t stride_fl,
+    bool idx_i64, bool ridx_i64, bool acc_i64, bool trk_i64, bool stp_i64
+) {
+    if (threadIdx.x != 0) return;
+    int cnt = 0;
+    const int mask_l = max_cache_len - 1;
+    for (int i = 0; i < B; ++i) {
+        int64_t sidx = load_idx(ssm_state_indices, i * stride_idx, idx_i64);
+        if (sidx <= static_cast<int64_t>(null_block_id)) continue;
+        int64_t ridx = load_idx(replay_indices, i * stride_ridx, ridx_i64);
+
+        int32_t n_hist = write_pos[ridx * stride_wp];
+        int32_t cb     = cache_base[ridx * stride_cb];
+        int8_t  fl     = is_flush[ridx * stride_fl];
+        bool fold_active = (fl != 0);
+
+        int64_t tidx = null_block_id;
+        int32_t trk_len = 0;
+        bool has_track = false;
+        if (has_track_arg) {
+            tidx = load_idx(mamba_track_indices, i * stride_track, trk_i64);
+            int32_t tstep = static_cast<int32_t>(load_idx(mamba_steps_to_track, i * stride_steps, stp_i64));
+            if (tidx > static_cast<int64_t>(null_block_id) && tstep >= 0) {
+                int32_t n_acc = static_cast<int32_t>(load_idx(accept_lens, i * stride_acc, acc_i64));
+                trk_len = n_hist - n_acc + tstep + 1;
+                has_track = true;
+            }
+        }
+
+        if (fold_active || has_track) {
+            if (cnt < 1024) {
+                ActiveCommitRow& row = scratch->rows[cnt++];
+                row.state_idx   = sidx;
+                row.replay_idx  = ridx;
+                row.track_idx   = tidx;
+                row.n_history   = n_hist;
+                row.base        = cb;
+                row.track_len   = trk_len;
+                row.fold_active = fold_active ? 1 : 0;
+                row.has_track   = has_track ? 1 : 0;
+            }
+        }
+
+        if (fold_active) {
+            cache_base[ridx * stride_cb] = (cb + n_hist) & mask_l;
+            write_pos[ridx * stride_wp]  = 0;
+            is_flush[ridx * stride_fl]   = 0;
+        }
+    }
+    scratch->n_active = cnt;
+}
+
+// v6: 2-barrier-per-v_tile, 0-spill, 0-bank-conflict, 3-CTA/SM (50% occ!) Tensor-Core Commit Fold!
+// SMEM: sK_hi(8704B) + sK_lo(8704B) + sH(8192B) + sD_hi(2560B) + sD_lo(2560B) + sDec(264B) = 30,984 B (<32KB -> 3 CTAs/SM!)
+template <bool HAS_RESIDUAL>
+__global__ __launch_bounds__(256, 3) void commit_fold_tc_sm89_k(
+    const CommitScratch* __restrict__ scratch,
+    __nv_bfloat16* __restrict__ h0,
+    const __nv_bfloat16* __restrict__ d_cache,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const float* __restrict__ g_cache,
+    const __nv_bfloat16* __restrict__ d_res,
+    const __nv_bfloat16* __restrict__ k_res,
+    int64_t st_h0_layer, int64_t st_h0_slot,
+    int64_t st_d_layer, int64_t st_d_slot,
+    int64_t st_k_layer, int64_t st_k_slot,
+    int64_t st_g_layer, int64_t st_g_slot,
+    int64_t st_dr_layer, int64_t st_dr_slot,
+    int64_t st_kr_layer, int64_t st_kr_slot,
+    int num_layers, int H, int HV, int max_cache_len
+) {
+    const int n_active = scratch->n_active;
+    if (n_active == 0) return;
+
+    constexpr int K = 128;
+    constexpr int V = 128;
+    constexpr int K_STR = 136;
+    constexpr int D_STR = 40;
+
+    __shared__ __align__(16) __nv_bfloat16 sK_hi[32][K_STR];
+    __shared__ __align__(16) __nv_bfloat16 sK_lo[32][K_STR];
+    __shared__ __align__(16) union {
+        uint4 u4[32][16];
+        uint32_t u32[32][64];
+    } sH;
+    __shared__ __align__(16) __nv_bfloat16 sD_hi[32][D_STR];
+    __shared__ __align__(16) __nv_bfloat16 sD_lo[32][D_STR];
+    __shared__ float sDecF[32];
+    __shared__ float sDecT[32];
+    __shared__ float sTotF;
+    __shared__ float sTotT;
+
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int wv   = wid >> 2;
+    const int wk   = wid & 3;
+    const int gid  = lane >> 2;
+    const int tg   = lane & 3;
+
+    const int row_in_16 = tid >> 4;
+    const int k8        = tid & 15;
+    const int rA = row_in_16;
+    const int rB = row_in_16 + 16;
+    const int swA = k8 ^ (rA & 7);
+    const int swB = k8 ^ (rB & 7);
+
+    const int rr0 = wv * 16 + gid;
+    const int rr1 = rr0 + 8;
+    const int sw0 = rr0 & 7;
+    const int sw1 = rr1 & 7;
+
+    const int dt_me = tid >> 2;      // 0..31 (for tid < 128)
+    const int vc_me = (tid & 3) * 8; // 0, 8, 16, 24
+
+    const int gqa = HV / H;
+    const int mask_l = max_cache_len - 1;
+    const int total_tasks = n_active * num_layers * HV * 2; // BV=64 (2 v_tiles per task -> half sK loads, half R/W!)
+
+    for (int task = blockIdx.x; task < total_tasks; task += gridDim.x) {
+        int v_half = task & 1;
+        int t0_id = task >> 1;
+        int hv = t0_id % HV;
+        int tmp = t0_id / HV;
+        int a_idx = tmp % n_active;
+        int layer = tmp / n_active;
+        int h = hv / gqa;
+
+        ActiveCommitRow r = scratch->rows[a_idx];
+        int L_hist  = min(max(r.n_history, 0), max_cache_len);
+        int L_fold  = r.fold_active ? L_hist : 0;
+        int L_track = r.has_track ? min(max(r.track_len, 0), L_hist) : 0;
+
+        if (wid == 0) {
+            const float* gp = g_cache + layer * st_g_layer + r.replay_idx * st_g_slot + hv * max_cache_len;
+            float gv = (lane < L_hist) ? gp[(r.base + lane) & mask_l] : 0.0f;
+            if (r.fold_active) {
+                float gf = (lane < L_fold) ? gv : 0.0f;
+                float pf = gf;
+                #pragma unroll
+                for (int off = 1; off < 32; off <<= 1) {
+                    float v = __shfl_up_sync(0xffffffffu, pf, off);
+                    if (lane >= off) pf += v;
+                }
+                float tot = __shfl_sync(0xffffffffu, pf, 31);
+                sDecF[lane] = (lane < L_fold) ? expf(tot - pf) : 0.0f;
+                if (lane == 0) sTotF = expf(tot);
+            }
+            if (r.has_track) {
+                float gt = (lane < L_track) ? gv : 0.0f;
+                float pt = gt;
+                #pragma unroll
+                for (int off = 1; off < 32; off <<= 1) {
+                    float v = __shfl_up_sync(0xffffffffu, pt, off);
+                    if (lane >= off) pt += v;
+                }
+                float tot = __shfl_sync(0xffffffffu, pt, 31);
+                sDecT[lane] = (lane < L_track) ? expf(tot - pt) : 0.0f;
+                if (lane == 0) sTotT = expf(tot);
+            }
+        }
+
+        const __nv_bfloat16* kp  = k_cache + layer * st_k_layer  + r.replay_idx * st_k_slot  + h * max_cache_len * K;
+        const __nv_bfloat16* krp = HAS_RESIDUAL ? (k_res + layer * st_kr_layer + r.replay_idx * st_kr_slot + h * max_cache_len * K) : nullptr;
+        uint4 z4 = make_uint4(0, 0, 0, 0);
+        for (int t = row_in_16; t < 32; t += 16) {
+            if (t < L_hist) {
+                int ph = (r.base + t) & mask_l;
+                *reinterpret_cast<uint4*>(&sK_hi[t][k8 * 8]) = *reinterpret_cast<const uint4*>(kp + ph * K + k8 * 8);
+                if constexpr (HAS_RESIDUAL) {
+                    *reinterpret_cast<uint4*>(&sK_lo[t][k8 * 8]) = *reinterpret_cast<const uint4*>(krp + ph * K + k8 * 8);
+                }
+            } else {
+                *reinterpret_cast<uint4*>(&sK_hi[t][k8 * 8]) = z4;
+                if constexpr (HAS_RESIDUAL) *reinterpret_cast<uint4*>(&sK_lo[t][k8 * 8]) = z4;
+            }
+        }
+        // Must ensure sDecF/sDecT/sK are ready before v_tile loop!
+        __syncthreads();
+
+        const __nv_bfloat16* dp  = d_cache + layer * st_d_layer  + r.replay_idx * st_d_slot  + hv * max_cache_len * V;
+        const __nv_bfloat16* drp = HAS_RESIDUAL ? (d_res + layer * st_dr_layer + r.replay_idx * st_dr_slot + hv * max_cache_len * V) : nullptr;
+        __nv_bfloat16* h0_head  = h0 + layer * st_h0_layer + r.state_idx * st_h0_slot + hv * V * K;
+        __nv_bfloat16* trk_head = r.has_track ? (h0 + layer * st_h0_layer + r.track_idx * st_h0_slot + hv * V * K) : nullptr;
+
+        const int ph_me = (r.base + dt_me) & mask_l;
+
+        // Loop passes (0=track first if BOTH active so h0_head isn't overwritten yet! 1=fold!)
+        // Wait: doing track BEFORE fold means h0_head is still intact when fold reads it — ZERO extra register copy of h0_r!!
+        for (int pass = 0; pass < 2; ++pass) {
+            bool active = (pass == 0) ? (r.has_track != 0) : (r.fold_active != 0);
+            if (!active) continue;
+
+            int L_use          = (pass == 0) ? L_track : L_fold;
+            float tot_exp      = (pass == 0) ? sTotT   : sTotF;
+            const float* sDec  = (pass == 0) ? sDecT   : sDecF;
+            __nv_bfloat16* dst = (pass == 0) ? trk_head : h0_head;
+            int n_kt = (L_use + 15) >> 4;
+            float my_dec = (tid < 128 && dt_me < L_use) ? sDec[dt_me] : 0.0f;
+
+            for (int v_sub = 0; v_sub < 2; ++v_sub) {
+                int v0 = (v_half * 2 + v_sub) * 32;
+
+                // 1) Coalesced 128-bit load of H0 directly into sH AND d(+d_res)*decay directly into sD_hi/sD_lo!
+                {
+                    const uint4* h0_4 = reinterpret_cast<const uint4*>(h0_head + v0 * K);
+                    sH.u4[rA][swA] = ld_cs_v4(h0_4 + rA * 16 + k8);
+                    sH.u4[rB][swB] = ld_cs_v4(h0_4 + rB * 16 + k8);
+                }
+                if (tid < 128) {
+                    if (dt_me < L_use) {
+                        uint4 vd = ld_cs_v4(dp + ph_me * V + v0 + vc_me);
+                        uint4 vr = HAS_RESIDUAL ? ld_cs_v4(drp + ph_me * V + v0 + vc_me) : z4;
+                        const __nv_bfloat162* bd = reinterpret_cast<const __nv_bfloat162*>(&vd);
+                        const __nv_bfloat162* br = reinterpret_cast<const __nv_bfloat162*>(&vr);
+                        uint4 hi4, lo4;
+                        __nv_bfloat162* bhi = reinterpret_cast<__nv_bfloat162*>(&hi4);
+                        __nv_bfloat162* blo = reinterpret_cast<__nv_bfloat162*>(&lo4);
+                        #pragma unroll
+                        for (int m = 0; m < 4; ++m) {
+                            float2 fd = __bfloat1622float2(bd[m]);
+                            if constexpr (HAS_RESIDUAL) {
+                                float2 fr = __bfloat1622float2(br[m]);
+                                fd.x += fr.x;
+                                fd.y += fr.y;
+                            }
+                            float x0 = fd.x * my_dec;
+                            float x1 = fd.y * my_dec;
+                            __nv_bfloat162 h2 = __floats2bfloat162_rn(x0, x1);
+                            float2 hf = __bfloat1622float2(h2);
+                            bhi[m] = h2;
+                            blo[m] = __floats2bfloat162_rn(x0 - hf.x, x1 - hf.y);
+                        }
+                        *reinterpret_cast<uint4*>(&sD_hi[dt_me][vc_me]) = hi4;
+                        *reinterpret_cast<uint4*>(&sD_lo[dt_me][vc_me]) = lo4;
+                    } else {
+                        *reinterpret_cast<uint4*>(&sD_hi[dt_me][vc_me]) = z4;
+                        *reinterpret_cast<uint4*>(&sD_lo[dt_me][vc_me]) = z4;
+                    }
+                }
+                __syncthreads(); // BARRIER 1 of 2!
+
+                // 2) Unpack H0 * tot_exp directly into MMA accumulator c[4][4] (NO separate h0_r copy!)
+                float c[4][4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int cu4 = wk * 4 + j;
+                    uint32_t u0 = sH.u32[rr0][(cu4 ^ sw0) * 4 + tg];
+                    uint32_t u1 = sH.u32[rr1][(cu4 ^ sw1) * 4 + tg];
+                    float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u0));
+                    float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u1));
+                    c[j][0] = f0.x * tot_exp; c[j][1] = f0.y * tot_exp;
+                    c[j][2] = f1.x * tot_exp; c[j][3] = f1.y * tot_exp;
+                }
+
+                // 3) Tensor Core MMA (only n_kt=1 for L<=16, n_kt=2 for L<=32!)
+                for (int kt = 0; kt < n_kt; ++kt) {
+                    int t0 = kt * 16;
+                    int a_t = t0 + (lane & 7) + ((lane & 16) ? 8 : 0);
+                    int a_v = wv * 16 + ((lane & 8) ? 8 : 0);
+                    uint32_t ahi0, ahi1, ahi2, ahi3, alo0, alo1, alo2, alo3;
+                    ldmatrix_x4_trans(ahi0, ahi1, ahi2, ahi3, &sD_hi[a_t][a_v]);
+                    ldmatrix_x4_trans(alo0, alo1, alo2, alo3, &sD_lo[a_t][a_v]);
+
+                    int b_t = t0 + (lane & 15);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        int b_k = wk * 32 + j * 8;
+                        uint32_t bhi0, bhi1;
+                        ldmatrix_x2_trans(bhi0, bhi1, &sK_hi[b_t][b_k]);
+                        mma_m16n8k16_bf16(c[j][0], c[j][1], c[j][2], c[j][3], ahi0, ahi1, ahi2, ahi3, bhi0, bhi1);
+                        mma_m16n8k16_bf16(c[j][0], c[j][1], c[j][2], c[j][3], alo0, alo1, alo2, alo3, bhi0, bhi1);
+                        if constexpr (HAS_RESIDUAL) {
+                            uint32_t blo0, blo1;
+                            ldmatrix_x2_trans(blo0, blo1, &sK_lo[b_t][b_k]);
+                            mma_m16n8k16_bf16(c[j][0], c[j][1], c[j][2], c[j][3], ahi0, ahi1, ahi2, ahi3, blo0, blo1);
+                        }
+                    }
+                }
+
+                // 4) Same thread writes back to its exact same sH slots (ZERO barrier needed before this!)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int cu4 = wk * 4 + j;
+                    __nv_bfloat162 p0 = __floats2bfloat162_rn(c[j][0], c[j][1]);
+                    __nv_bfloat162 p1 = __floats2bfloat162_rn(c[j][2], c[j][3]);
+                    sH.u32[rr0][(cu4 ^ sw0) * 4 + tg] = *reinterpret_cast<const uint32_t*>(&p0);
+                    sH.u32[rr1][(cu4 ^ sw1) * 4 + tg] = *reinterpret_cast<const uint32_t*>(&p1);
+                }
+                __syncthreads(); // BARRIER 2 of 2! (Also ensures all warps finished reading sD_hi/lo!)
+
+                // 5) 100% Coalesced 128-bit streaming store! (Same thread overwrites sH[rA/rB] next v_tile -> ZERO trailing barrier!)
+                uint4* dst4 = reinterpret_cast<uint4*>(dst + v0 * K);
+                st_cs_v4(dst4 + rA * 16 + k8, sH.u4[rA][swA]);
+                st_cs_v4(dst4 + rB * 16 + k8, sH.u4[rB][swB]);
+            }
+        }
+        __syncthreads(); // Ensure sK_hi/sK_lo are safe before next persistent task overwrites them!
+    }
+}
+
+__global__ __launch_bounds__(256, 4) void conv_window_scatter_dual_sm89_k(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    const void* __restrict__ act_dst_idx,
+    const void* __restrict__ act_step_idx,
+    const void* __restrict__ trk_dst_idx,
+    const void* __restrict__ trk_step_idx,
+    const void* __restrict__ src_idx_arr,
+    int dim, int src_req_size, int src_step_size, int dst_req_size,
+    int64_t src_layer_st, int64_t src_req_st, int64_t src_step_st, int64_t src_dim_st,
+    int64_t dst_layer_st, int64_t dst_req_st,
+    int64_t st_adst, int64_t st_astp, int64_t st_tdst, int64_t st_tstp, int64_t st_sidx,
+    bool adst_i64, bool astp_i64, bool tdst_i64, bool tstp_i64, bool sidx_i64,
+    bool has_track, bool has_src_idx
+) {
+    int req = blockIdx.y;
+    int layer = blockIdx.z;
+    int64_t a_step = load_idx(act_step_idx, req * st_astp, astp_i64);
+    int64_t a_dst  = load_idx(act_dst_idx,  req * st_adst, adst_i64);
+    int64_t s_idx  = has_src_idx ? load_idx(src_idx_arr, req * st_sidx, sidx_i64) : static_cast<int64_t>(req);
+    bool do_act = (a_step >= 0 && a_step < src_step_size && a_dst >= 0 && a_dst < dst_req_size && s_idx >= 0 && s_idx < src_req_size);
+    int64_t t_step = -1, t_dst = -1;
+    bool do_trk = false;
+    if (has_track) {
+        t_step = load_idx(trk_step_idx, req * st_tstp, tstp_i64);
+        t_dst  = load_idx(trk_dst_idx,  req * st_tdst, tdst_i64);
+        do_trk = (t_step >= 0 && t_step < src_step_size && t_dst >= 0 && t_dst < dst_req_size && s_idx >= 0 && s_idx < src_req_size);
+    }
+    if (!do_act && !do_trk) return;
+
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int d0 = blockIdx.x * 256 + wid * 32;
+    if (d0 >= dim) return;
+
+    __shared__ __align__(16) __nv_bfloat16 sIn[8][32 * 16];
+    __shared__ __align__(16) __nv_bfloat16 sOut[8][96];
+
+    const __nv_bfloat16* sp_base = src + layer * src_layer_st + s_idx * src_req_st + d0 * src_dim_st;
+    const int total_bf16 = 32 * static_cast<int>(src_dim_st);
+    const int total_u4   = total_bf16 >> 3;
+
+    if ((reinterpret_cast<uintptr_t>(sp_base) & 15) == 0 && (total_bf16 & 7) == 0 && src_dim_st <= 16 && d0 + 32 <= dim) {
+        const uint4* sp4 = reinterpret_cast<const uint4*>(sp_base);
+        uint4* sm4 = reinterpret_cast<uint4*>(sIn[wid]);
+        for (int i = lane; i < total_u4; i += 32) {
+            sm4[i] = ld_cs_v4(sp4 + i);
+        }
+        __syncwarp();
+        if (do_act) {
+            int off = static_cast<int>(a_step * src_step_st);
+            sOut[wid][lane * 3 + 0] = sIn[wid][lane * src_dim_st + off + 0];
+            sOut[wid][lane * 3 + 1] = sIn[wid][lane * src_dim_st + off + 1];
+            sOut[wid][lane * 3 + 2] = sIn[wid][lane * src_dim_st + off + 2];
+            __syncwarp();
+            uint4* dp4 = reinterpret_cast<uint4*>(dst + layer * dst_layer_st + a_dst * dst_req_st + d0 * 3);
+            const uint4* om4 = reinterpret_cast<const uint4*>(sOut[wid]);
+            if (lane < 12) st_cs_v4(dp4 + lane, om4[lane]);
+        }
+        if (do_trk) {
+            if (do_act) __syncwarp();
+            int off = static_cast<int>(t_step * src_step_st);
+            sOut[wid][lane * 3 + 0] = sIn[wid][lane * src_dim_st + off + 0];
+            sOut[wid][lane * 3 + 1] = sIn[wid][lane * src_dim_st + off + 1];
+            sOut[wid][lane * 3 + 2] = sIn[wid][lane * src_dim_st + off + 2];
+            __syncwarp();
+            uint4* dp4 = reinterpret_cast<uint4*>(dst + layer * dst_layer_st + t_dst * dst_req_st + d0 * 3);
+            const uint4* om4 = reinterpret_cast<const uint4*>(sOut[wid]);
+            if (lane < 12) st_cs_v4(dp4 + lane, om4[lane]);
+        }
+    } else {
+        int d = d0 + lane;
+        if (d < dim) {
+            const __nv_bfloat16* sp = src + layer * src_layer_st + s_idx * src_req_st + d * src_dim_st;
+            if (do_act) {
+                __nv_bfloat16* dp = dst + layer * dst_layer_st + a_dst * dst_req_st + d * 3;
+                const __nv_bfloat16* rp = sp + a_step * src_step_st;
+                dp[0] = rp[0]; dp[1] = rp[1]; dp[2] = rp[2];
+            }
+            if (do_trk) {
+                __nv_bfloat16* dp = dst + layer * dst_layer_st + t_dst * dst_req_st + d * 3;
+                const __nv_bfloat16* rp = sp + t_step * src_step_st;
+                dp[0] = rp[0]; dp[1] = rp[1]; dp[2] = rp[2];
+            }
+        }
+    }
+}
+
+void commit_gdn_replayssm_circular_sm89(
+    torch::Tensor checkpoint_state, torch::Tensor d_cache, torch::Tensor k_cache, torch::Tensor g_cache,
+    c10::optional<torch::Tensor> d_residual_cache, c10::optional<torch::Tensor> k_residual_cache,
+    torch::Tensor state_batch_indices, torch::Tensor replay_indices,
+    torch::Tensor write_pos, torch::Tensor cache_base, torch::Tensor is_flush, torch::Tensor accept_lens,
+    c10::optional<torch::Tensor> mamba_track_indices, c10::optional<torch::Tensor> mamba_steps_to_track,
+    int null_block_id
+) {
+    int num_layers = static_cast<int>(checkpoint_state.size(0));
+    int HV = static_cast<int>(checkpoint_state.size(2));
+    int H = static_cast<int>(k_cache.size(2));
+    int max_cache_len = static_cast<int>(d_cache.size(3));
+    int B = static_cast<int>(state_batch_indices.size(0));
+    if (B <= 0) return;
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    CommitScratch* scr = get_scratch();
+    bool has_trk = mamba_track_indices.has_value() && mamba_steps_to_track.has_value();
+    bool has_res = d_residual_cache.has_value() && k_residual_cache.has_value();
+
+    commit_prescan_and_finish_k<<<1, 32, 0, stream>>>(
+        scr, state_batch_indices.data_ptr(), replay_indices.data_ptr(),
+        write_pos.data_ptr<int32_t>(), cache_base.data_ptr<int32_t>(), is_flush.data_ptr<int8_t>(),
+        accept_lens.data_ptr(),
+        has_trk ? mamba_track_indices->data_ptr() : nullptr,
+        has_trk ? mamba_steps_to_track->data_ptr() : nullptr,
+        B, max_cache_len, null_block_id, has_trk,
+        state_batch_indices.stride(0), replay_indices.stride(0), accept_lens.stride(0),
+        has_trk ? mamba_track_indices->stride(0) : 0,
+        has_trk ? mamba_steps_to_track->stride(0) : 0,
+        write_pos.stride(0), cache_base.stride(0), is_flush.stride(0),
+        state_batch_indices.scalar_type() == torch::kInt64,
+        replay_indices.scalar_type() == torch::kInt64,
+        accept_lens.scalar_type() == torch::kInt64,
+        has_trk && mamba_track_indices->scalar_type() == torch::kInt64,
+        has_trk && mamba_steps_to_track->scalar_type() == torch::kInt64
+    );
+
+    const __nv_bfloat16* dr_ptr = has_res ? reinterpret_cast<const __nv_bfloat16*>(d_residual_cache->data_ptr()) : nullptr;
+    const __nv_bfloat16* kr_ptr = has_res ? reinterpret_cast<const __nv_bfloat16*>(k_residual_cache->data_ptr()) : nullptr;
+    int64_t st_dr_l = has_res ? d_residual_cache->stride(0) : 0;
+    int64_t st_dr_s = has_res ? d_residual_cache->stride(1) : 0;
+    int64_t st_kr_l = has_res ? k_residual_cache->stride(0) : 0;
+    int64_t st_kr_s = has_res ? k_residual_cache->stride(1) : 0;
+
+    int grid_ctas = 384; // 3 CTAs/SM x 128 SMs!
+    if (has_res) {
+        commit_fold_tc_sm89_k<true><<<grid_ctas, 256, 0, stream>>>(
+            scr, reinterpret_cast<__nv_bfloat16*>(checkpoint_state.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(d_cache.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(k_cache.data_ptr()),
+            g_cache.data_ptr<float>(), dr_ptr, kr_ptr,
+            checkpoint_state.stride(0), checkpoint_state.stride(1),
+            d_cache.stride(0), d_cache.stride(1), k_cache.stride(0), k_cache.stride(1),
+            g_cache.stride(0), g_cache.stride(1), st_dr_l, st_dr_s, st_kr_l, st_kr_s,
+            num_layers, H, HV, max_cache_len);
+    } else {
+        commit_fold_tc_sm89_k<false><<<grid_ctas, 256, 0, stream>>>(
+            scr, reinterpret_cast<__nv_bfloat16*>(checkpoint_state.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(d_cache.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(k_cache.data_ptr()),
+            g_cache.data_ptr<float>(), nullptr, nullptr,
+            checkpoint_state.stride(0), checkpoint_state.stride(1),
+            d_cache.stride(0), d_cache.stride(1), k_cache.stride(0), k_cache.stride(1),
+            g_cache.stride(0), g_cache.stride(1), 0, 0, 0, 0,
+            num_layers, H, HV, max_cache_len);
+    }
+}
+
+void conv_window_scatter_dual_sm89(
+    torch::Tensor dst, torch::Tensor src,
+    torch::Tensor act_dst_idx, torch::Tensor act_step_idx,
+    c10::optional<torch::Tensor> trk_dst_idx, c10::optional<torch::Tensor> trk_step_idx,
+    c10::optional<torch::Tensor> src_idx
+) {
+    int B = static_cast<int>(act_step_idx.size(0));
+    if (B <= 0 || dst.numel() == 0) return;
+    int num_layers = static_cast<int>(dst.size(0));
+    int dst_req_size = static_cast<int>(dst.size(1));
+    int dim = static_cast<int>(dst.size(2));
+    int src_req_size = static_cast<int>(src.size(1));
+    int src_step_size = static_cast<int>(src.size(2));
+    bool has_trk = trk_dst_idx.has_value() && trk_step_idx.has_value();
+    bool has_sidx = src_idx.has_value();
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    dim3 grid((dim + 255) / 256, B, num_layers);
+    conv_window_scatter_dual_sm89_k<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(src.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(dst.data_ptr()),
+        act_dst_idx.data_ptr(), act_step_idx.data_ptr(),
+        has_trk ? trk_dst_idx->data_ptr() : nullptr,
+        has_trk ? trk_step_idx->data_ptr() : nullptr,
+        has_sidx ? src_idx->data_ptr() : nullptr,
+        dim, src_req_size, src_step_size, dst_req_size,
+        src.stride(0), src.stride(1), src.stride(2), src.stride(3),
+        dst.stride(0), dst.stride(1),
+        act_dst_idx.stride(0), act_step_idx.stride(0),
+        has_trk ? trk_dst_idx->stride(0) : 0,
+        has_trk ? trk_step_idx->stride(0) : 0,
+        has_sidx ? src_idx->stride(0) : 0,
+        act_dst_idx.scalar_type() == torch::kInt64,
+        act_step_idx.scalar_type() == torch::kInt64,
+        has_trk && trk_dst_idx->scalar_type() == torch::kInt64,
+        has_trk && trk_step_idx->scalar_type() == torch::kInt64,
+        has_sidx && src_idx->scalar_type() == torch::kInt64,
+        has_trk, has_sidx);
+}
+
+void init_commit_scratch() { get_scratch(); }
+
+} // namespace sm89_replayssm_commit
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("gdn_replayssm_spec_circular_bf16", &sm89_replayssm_v8::gdn_replayssm_spec_circular_bf16,
           py::arg("q"), py::arg("k"), py::arg("v"), py::arg("a"), py::arg("b"),
@@ -774,4 +1351,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("use_qk_l2norm"), py::arg("is_flush_kernel"),
           py::arg("store_exact_raw"), py::arg("store_residual"), py::arg("null_block_id"),
           py::arg("force_bv") = 0);
+    m.def("init_commit_scratch", &sm89_replayssm_commit::init_commit_scratch);
+    m.def("commit_gdn_replayssm_circular_sm89", &sm89_replayssm_commit::commit_gdn_replayssm_circular_sm89);
+    m.def("conv_window_scatter_dual_sm89", &sm89_replayssm_commit::conv_window_scatter_dual_sm89);
 }

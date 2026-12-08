@@ -920,9 +920,38 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 shared_output = self._gate_shared_output_out_of_place(
                     hidden_states, shared_output
                 )
-            final_hidden_states = self._forward_router_experts(
-                hidden_states, defer_finalize=defer_finalize
-            )
+            _sm89_staged_shared = False
+            if (
+                shared_output is not None
+                and use_fused_gate
+                and not defer_finalize
+                and hidden_states.shape[0] > 4
+                and hidden_states.is_cuda
+                and hidden_states.dtype == torch.bfloat16
+                and shared_output.dtype == torch.bfloat16
+                and self.shared_expert_gate.weight.dtype == torch.bfloat16
+                and os.environ.get("SGLANG_QWEN4_SM89_MOE_SHARED_FUSE", "1") == "1"
+            ):
+                _sgw_sq = self.shared_expert_gate.weight.squeeze()
+                self.experts._sm89_pending_shared_add = (shared_output, _sgw_sq)
+                from sglang.srt.layers import sm89_qwen4_p5_helpers as _p5h
+                _sm89_fp8_slot = [shared_output, _sgw_sq, False]
+                _p5h._SM89_PENDING_SHARED_ADD = _sm89_fp8_slot
+                _sm89_staged_shared = True
+            try:
+                final_hidden_states = self._forward_router_experts(
+                    hidden_states, defer_finalize=defer_finalize
+                )
+            finally:
+                if _sm89_staged_shared:
+                    from sglang.srt.layers import sm89_qwen4_p5_helpers as _p5h
+                    _p5h._SM89_PENDING_SHARED_ADD = None
+                    _consumed_nvfp4 = getattr(self.experts, "_sm89_pending_shared_add", None) is None
+                    _consumed_fp8 = bool(_sm89_fp8_slot[2])
+                    if _consumed_nvfp4 or _consumed_fp8:
+                        shared_output = None
+                    if not _consumed_nvfp4:
+                        self.experts._sm89_pending_shared_add = None
 
         if defer_finalize:
             if shared_output is None:

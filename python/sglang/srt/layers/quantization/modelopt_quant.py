@@ -3369,18 +3369,41 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             )
 
             ext = _get_sm89_nvfp4_moe_ext()
-            out_sm89 = ext.nvfp4_moe_forward(
-                hs_c,
-                layer.w13_weight,
-                layer.w13_weight_scale,
-                layer.w13_weight_scale_2,
-                layer.w2_weight,
-                layer.w2_weight_scale,
-                layer.w2_weight_scale_2,
-                tw,
-                ti,
-                self._sm89_m_split,
-            )
+            _pending_sh = getattr(layer, "_sm89_pending_shared_add", None)
+            if (
+                _pending_sh is not None
+                and hs_c.shape[0] > self._sm89_m_split
+                and hasattr(ext, "nvfp4_moe_forward_fused_shared")
+            ):
+                layer._sm89_pending_shared_add = None
+                _sh_out, _sh_gw = _pending_sh
+                out_sm89 = ext.nvfp4_moe_forward_fused_shared(
+                    hs_c,
+                    layer.w13_weight,
+                    layer.w13_weight_scale,
+                    layer.w13_weight_scale_2,
+                    layer.w2_weight,
+                    layer.w2_weight_scale,
+                    layer.w2_weight_scale_2,
+                    tw,
+                    ti,
+                    _sh_out,
+                    _sh_gw,
+                    self._sm89_m_split,
+                )
+            else:
+                out_sm89 = ext.nvfp4_moe_forward(
+                    hs_c,
+                    layer.w13_weight,
+                    layer.w13_weight_scale,
+                    layer.w13_weight_scale_2,
+                    layer.w2_weight,
+                    layer.w2_weight_scale,
+                    layer.w2_weight_scale_2,
+                    tw,
+                    ti,
+                    self._sm89_m_split,
+                )
             if self.moe_runner_config.inplace:
                 hs.copy_(out_sm89)
                 output = hs

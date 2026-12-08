@@ -305,7 +305,7 @@ def fused_experts_none_to_triton(
             hs_c = hs if hs.is_contiguous() else hs.contiguous()
             tw = topk_weights if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()) else topk_weights.to(torch.float32).contiguous()
             ti = topk_ids if (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()) else topk_ids.to(torch.int32).contiguous()
-            # SM89-P2-MOE-8TOK (0-spill single-pass W1 for skewed B=1 M=2..8, 1.25x!)
+            # SM89-P2-MOE-8TOK (0-spill single-pass W1 for skewed B=1 M=2..8, 1.20x!)
             _p2f = None
             if (
                 os.environ.get("SGLANG_QWEN4_SM89_MOE_8TOK", "0") == "1"
@@ -322,6 +322,9 @@ def fused_experts_none_to_triton(
                 from sglang.srt.layers.sm89_qwen4_p5_helpers import get_p5_ext
                 _p5 = get_p5_ext()
             if _p2f is not None:
+                if not getattr(_p2f, "_sm89_p2_8tok_logged", False):
+                    _p2f._sm89_p2_8tok_logged = True
+                    print(f"[SM89-P2] FP8 MoE 8-tok decode active! M={hs_c.shape[0]}", flush=True)
                 out_sm89 = _p2f.moe_decode_v5_8tok(
                     hs_c,
                     quant_info.w13_weight,
@@ -413,6 +416,21 @@ def fused_experts_none_to_triton(
                 ):
                     _pa1q, _pa1s = a1_q, a1_scale
                 _epi_mode = int(os.environ.get("SGLANG_QWEN4_SM89_FP8_MOE_PF_EPI", "1"))
+                if not getattr(_pf, "_sm89_p0_moe_logged", False):
+                    _pf._sm89_p0_moe_logged = True
+                    print(f"[SM89-P0] FP8 MoE Prefill/M>=80 active! M={_m} pre_quant={_pa1q is not None} epi={_epi_mode}", flush=True)
+                from sglang.srt.layers import sm89_qwen4_p5_helpers as _p5h
+                _sh_out, _sh_gw = None, None
+                _slot = getattr(_p5h, "_SM89_PENDING_SHARED_ADD", None)
+                if (
+                    _slot is not None
+                    and not _slot[2]
+                    and not torch.cuda.is_current_stream_capturing()
+                    and _slot[0].shape == (_m, 2048)
+                    and _slot[1].numel() == 2048
+                ):
+                    _sh_out, _sh_gw = _slot[0], _slot[1]
+                    _slot[2] = True
                 out_pf = _pf.moe_prefill_fp8_v5(
                     hs_c,
                     quant_info.w13_weight,
@@ -425,6 +443,8 @@ def fused_experts_none_to_triton(
                     _pa1s,
                     _epi_mode,
                     0,
+                    _sh_out,
+                    _sh_gw,
                 )
                 if runner_config.inplace:
                     hs.copy_(out_pf)

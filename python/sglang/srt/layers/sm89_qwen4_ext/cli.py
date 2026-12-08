@@ -14,7 +14,8 @@ DEFAULT_SM89_SHARED_ENV: dict[str, str] = {
     "SGLANG_QWEN4_ONLINE_FP8_DENSE": "0",
     "SGLANG_QWEN4_ONLINE_FP8_MSE": "0",
     "SGLANG_QWEN4_SM89_HC_FP8": "0",
-    "SGLANG_QWEN4_FP8_LM_HEAD": "0",
+    # Target 100% lossless native BF16 lm_head; Draft-only Per-Channel MSE FP8 lm_head (-0.5 ms/step)
+    "SGLANG_QWEN4_FP8_LM_HEAD": "draft",
     # Shared SM89 P1-P8 + Dec 5 Nsight-guided kernels
     "SGLANG_QWEN4_SM89_QSA": "1",
     "SGLANG_QWEN4_SM89_QSA_TC_DEC": "1",
@@ -44,6 +45,11 @@ DEFAULT_SM89_SHARED_ENV: dict[str, str] = {
     "SGLANG_QWEN4_SM89_REPLAYSSM": "1",
     "SGLANG_QWEN4_SM89_REPLAYSSM_MAX_B": "32",
     "SGLANG_QWEN4_REPLAYSSM_LAZY_FOLD_BF16": "1",
+    # v2.3.0 Roofline Optimizations (TC ReplaySSM Commit + Dual Conv, C++ L2-Sliced HC, Zero-Copy GDN Conv1d+Split, Shared-Expert MoE Fusion)
+    "SGLANG_QWEN4_SM89_REPLAYSSM_COMMIT": "1",
+    "SGLANG_QWEN4_SM89_HC_OPT2A": "1",
+    "SGLANG_QWEN4_SM89_GDN_CONV_SPLIT": "1",
+    "SGLANG_QWEN4_SM89_MOE_SHARED_FUSE": "1",
     # Safe DFlash2 CUDA Graph flags
     "SGLANG_OPT_DFLASH_AUX_GRAPH": "0",
     "SGLANG_OPT_DFLASH_COMMIT_METADATA": "0",
