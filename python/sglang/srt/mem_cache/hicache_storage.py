@@ -158,6 +158,8 @@ class PoolName(str, Enum):
     DRAFT = "draft"
     DRAFT_INDEXER = "draft_indexer"
     DRAFT_SWA = "draft_swa"
+    DRAFT_MTP = "draft_mtp"
+    DRAFT_MTP_INDEXER = "draft_mtp_indexer"
 
     def __str__(self) -> str:
         return self.value

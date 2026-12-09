@@ -323,6 +323,46 @@ class SpeculativeAlgorithm(Enum):
         if self.is_dflash():
             # V2 worker drives both overlap and non-overlap (scheduler runs it
             # synchronously when overlap is disabled), same as EAGLE.
+            import os
+
+            env_dmtp = os.getenv("SGLANG_DMTP_T1_RESIDUAL")
+            use_dmtp = env_dmtp == "1"
+            if not use_dmtp and env_dmtp != "0":
+                draft_path = getattr(
+                    server_args, "speculative_draft_model_path", None
+                )
+                if draft_path:
+                    from sglang.srt.hf_transformers.config import get_config
+                    from sglang.srt.speculative.dmtp_qsa_contract import (
+                        is_dmtp_draft_config,
+                    )
+
+                    draft_cfg = get_config(
+                        draft_path,
+                        trust_remote_code=getattr(
+                            server_args, "trust_remote_code", False
+                        ),
+                        revision=getattr(
+                            server_args, "speculative_draft_model_revision", None
+                        ),
+                    )
+                    use_dmtp = is_dmtp_draft_config(draft_cfg)
+            if use_dmtp:
+                from sglang.srt.hf_transformers.config import get_config
+                from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+                config = get_config(
+                    server_args.model_path,
+                    trust_remote_code=server_args.trust_remote_code,
+                    revision=server_args.revision,
+                )
+                if is_qwen_qsa(config):
+                    from sglang.srt.speculative.dmtp_qsa_worker import QSAMTPWorker
+
+                    return QSAMTPWorker
+                from sglang.srt.speculative.dmtp_worker import DMTPWorkerV2
+
+                return DMTPWorkerV2
             from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 
             return DFlashWorkerV2

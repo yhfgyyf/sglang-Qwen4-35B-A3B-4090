@@ -25,6 +25,7 @@ class CacheInitParams:
     page_size: int
 
     is_eagle: bool = False
+    allow_bigram_with_mamba: bool = False
     tp_cache_group: Optional[torch.distributed.ProcessGroup] = None
     attn_cp_cache_group: Optional[torch.distributed.ProcessGroup] = None
     attn_tp_cache_group: Optional[torch.distributed.ProcessGroup] = None

@@ -675,11 +675,17 @@ class QSAIndexer(MultiPlatformOp):
         forward_batch,
         indexer_metadata,
         cp_global_rope_positions: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        *,
+        kv_only: bool = False,
+    ) -> torch.Tensor | None:
         """Portable orchestration shared by different platforms.
         Fast paths are gated per platforms inside kernel calls.
         """
         forward_mode = forward_batch.forward_mode
+        if kv_only and (
+            forward_mode.name != "EXTEND" or cp_global_rope_positions is not None
+        ):
+            raise ValueError("QSA state-only indexing requires non-CP EXTEND")
         is_target_verify = getattr(forward_mode, "is_target_verify", lambda: False)()
         is_draft_extend = getattr(forward_mode, "is_draft_extend_v2", lambda: False)()
         if cp_global_rope_positions is not None and not (
@@ -776,6 +782,8 @@ class QSAIndexer(MultiPlatformOp):
             state_slots=state_slots,
             state_stored=state_stored,
         )
+        if kv_only:
+            return None
         if forward_mode.is_decode() or is_target_verify or is_draft_extend:
             compressed_cache, page_table, compressed_lengths, max_model_len = (
                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)

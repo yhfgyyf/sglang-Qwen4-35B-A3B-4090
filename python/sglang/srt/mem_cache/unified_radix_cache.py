@@ -1680,7 +1680,13 @@ class UnifiedRadixCache(BasePrefixCache):
         # A finished request hands its component state (mamba) to the tree
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
-        token_ids = req.full_untruncated_fill_ids[:up_to]
+        _full_ids = req.full_untruncated_fill_ids
+        _tok_end = (
+            min(up_to + 1, len(_full_ids))
+            if self.tree_core.is_eagle and up_to < len(_full_ids)
+            else up_to
+        )
+        token_ids = _full_ids[:_tok_end]
 
         if self.disable:
             if is_finished:
@@ -1740,9 +1746,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             return
 
-        kv_indices = kv_indices_orig[:effective_cache_len]
-
         radix_key = radix_key.page_aligned(self.page_size)
+        kv_indices = kv_indices_orig[: len(radix_key)]
         page_aligned_len = len(radix_key)
         values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
 

@@ -1979,15 +1979,58 @@ class KVCacheConfigurator:
                         "page-major KV layout is not supported with fp4 KV cache"
                     )
                 follows_target_swa = self._draft_follows_target_swa()
-                token_to_kv_pool = self._build_mha_kv_pool(
-                    max_total_num_tokens=(
-                        self.memory_pool_config.swa_max_total_num_tokens
-                        if follows_target_swa
-                        else sizes.max_total_num_tokens
-                    ),
-                    mha_pool_class=mha_pool_class,
-                    quant_method=quant_method,
-                )
+                _dmtp_swa_split = None
+                if (
+                    self.is_draft_worker
+                    and not follows_target_swa
+                    and not get_spec().speculative_dflash_draft_kv_ring
+                    and quant_method is None
+                ):
+                    from sglang.srt.speculative.dmtp_qsa_contract import (
+                        dmtp_hybrid_swa_ring_layer_split,
+                    )
+                    _dmtp_swa_split = dmtp_hybrid_swa_ring_layer_split(
+                        self.model_config.hf_config
+                    )
+                if _dmtp_swa_split is not None:
+                    from sglang.srt.speculative.dflash_draft_ring import (
+                        draft_kv_ring_pool_rows_from_config,
+                    )
+                    swa_ids, full_ids = _dmtp_swa_split
+                    ring_rows = draft_kv_ring_pool_rows_from_config(
+                        self.model_config.hf_config,
+                        req_to_token_rows=req_to_token_pool.req_to_token.shape[0],
+                        page_size=max(int(self.pool_page_size or 1), 1),
+                    )
+                    token_to_kv_pool = SWAKVPool(
+                        size=sizes.max_total_num_tokens,
+                        size_swa=ring_rows,
+                        page_size=self.pool_page_size,
+                        dtype=self.kv_cache_dtype,
+                        post_capture_active=False,
+                        head_num=self.model_config.get_num_kv_heads(
+                            get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+                        ),
+                        head_dim=self.model_config.head_dim,
+                        swa_attention_layer_ids=swa_ids,
+                        full_attention_layer_ids=full_ids,
+                        device=self.device,
+                        enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
+                        token_to_kv_pool_class=mha_pool_class,
+                        enable_memory_saver=get_exec().features.enable_memory_saver,
+                        v_head_dim=self.model_config.v_head_dim,
+                    )
+                    token_to_kv_pool._dmtp_swa_ring_mode = True
+                else:
+                    token_to_kv_pool = self._build_mha_kv_pool(
+                        max_total_num_tokens=(
+                            self.memory_pool_config.swa_max_total_num_tokens
+                            if follows_target_swa
+                            else sizes.max_total_num_tokens
+                        ),
+                        mha_pool_class=mha_pool_class,
+                        quant_method=quant_method,
+                    )
                 if follows_target_swa:
                     token_to_kv_pool.follows_target_swa_ids = True
                     logger.info(
@@ -3025,30 +3068,73 @@ class KVCacheConfigurator:
         return token_to_kv_pool
 
     def _dflash_draft_kv_ring_bytes(self) -> int:
-        if self.is_draft_worker or not get_spec().speculative_dflash_draft_kv_ring:
+        if self.is_draft_worker:
             return 0
         from sglang.srt.speculative.dflash_draft_ring import (
             draft_kv_ring_pool_rows_from_config,
         )
 
-        max_num_reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
-        page_size = get_schedule().page_size * self.dflash_draft_loc_space_scale
-        rows = draft_kv_ring_pool_rows_from_config(
-            self.spec_aux_config.draft_model_config.hf_config,
-            # Request rows, PD pre-alloc rows and the padding row.
-            req_to_token_rows=(
-                self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 1
-            ),
-            page_size=page_size,
-        )
-        # The pool adds one padding page.
-        ring_bytes = (rows + page_size) * int(self.dflash_draft_cell_size_per_token)
-        logger.info(
-            "DFLASH draft KV ring: %d rows, %.2f GB charged to the KV budget.",
-            rows,
-            ring_bytes / (1 << 30),
-        )
-        return ring_bytes
+        if get_spec().speculative_dflash_draft_kv_ring:
+            max_num_reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
+            page_size = get_schedule().page_size * self.dflash_draft_loc_space_scale
+            rows = draft_kv_ring_pool_rows_from_config(
+                self.spec_aux_config.draft_model_config.hf_config,
+                # Request rows, PD pre-alloc rows and the padding row.
+                req_to_token_rows=(
+                    self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 1
+                ),
+                page_size=page_size,
+            )
+            # The pool adds one padding page.
+            ring_bytes = (rows + page_size) * int(self.dflash_draft_cell_size_per_token)
+            logger.info(
+                "DFLASH draft KV ring: %d rows, %.2f GB charged to the KV budget.",
+                rows,
+                ring_bytes / (1 << 30),
+            )
+            return ring_bytes
+
+        # DMTP Hybrid SWA Ring: SWA layers (L0..L3) live in a fixed ring while
+        # full-attention layer(s) (L4) remain on Target's shared Radix Cache.
+        if (
+            self.spec_aux_config.draft_model_config is not None
+            and self.dflash_draft_cell_size_per_token is not None
+        ):
+            from sglang.srt.speculative.dmtp_qsa_contract import (
+                dmtp_hybrid_swa_ring_layer_split,
+            )
+            draft_hf_cfg = self.spec_aux_config.draft_model_config.hf_config
+            split = dmtp_hybrid_swa_ring_layer_split(draft_hf_cfg)
+            if split is not None:
+                swa_ids, full_ids = split
+                max_num_reqs = max(
+                    1, get_schedule().max_running_requests // self.attn_dp_size
+                )
+                page_size = get_schedule().page_size * self.dflash_draft_loc_space_scale
+                rows = draft_kv_ring_pool_rows_from_config(
+                    draft_hf_cfg,
+                    req_to_token_rows=(
+                        self._req_pool_rows(max_num_reqs)
+                        + self._req_pool_pre_alloc_size()
+                        + 1
+                    ),
+                    page_size=page_size,
+                )
+                swa_cell = (
+                    int(self.dflash_draft_cell_size_per_token)
+                    * len(swa_ids)
+                    // (len(swa_ids) + len(full_ids))
+                )
+                ring_bytes = (rows + page_size) * swa_cell
+                logger.info(
+                    "DMTP hybrid draft SWA KV ring: %d SWA layers x %d rows (%.2f GB fixed) + %d full layer(s) per-token.",
+                    len(swa_ids),
+                    rows,
+                    ring_bytes / (1 << 30),
+                    len(full_ids),
+                )
+                return ring_bytes
+        return 0
 
     def _hybrid_full_attention_pool_class(
         self, *, mha_pool_class: type, mla_pool_class: type, dsa_pool_class: type

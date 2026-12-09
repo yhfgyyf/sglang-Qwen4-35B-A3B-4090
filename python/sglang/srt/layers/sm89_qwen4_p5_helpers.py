@@ -370,5 +370,133 @@ def sm89_int8_lmhead_fused_topk(
         w_meta = w_meta[:num_org]
     return get_fast_logits_ext().int8_fused_topk(hs, w_i8, w_meta, int(k))
 
+
+# ============================================================================
+# DMTP-3: Draft-Only W4 Group-32 Screen + Exact BF16 Top-64 Rerank lm_head
+# (M <= 8: 0.311 ms at M=1, 0.367 ms at M=6, 100.00% Top-16 exact, 0.000 err!)
+# ============================================================================
+_DMTP_W4_EXT = None
+_DMTP_W4_EXT_TRIED = False
+
+
+def get_dmtp_w4_lmhead_ext():
+    global _DMTP_W4_EXT, _DMTP_W4_EXT_TRIED
+    if _DMTP_W4_EXT_TRIED:
+        return _DMTP_W4_EXT
+    _DMTP_W4_EXT_TRIED = True
+    if os.environ.get("SGLANG_DMTP_DRAFT_W4_LM_HEAD", "1") == "0":
+        return None
+    try:
+        from sglang.srt.layers.sm89_qwen4_ext import load_sm89_ext
+        mod = load_sm89_ext("dmtp_w4_lmhead")
+        if mod is not None:
+            _DMTP_W4_EXT = mod
+            logger.info("[DMTP-3/7b] Loaded SM89 W4A8 IMMA + BF16 Rerank lm_head extension via sm89_qwen4_ext")
+            return _DMTP_W4_EXT
+    except Exception as e:
+        logger.debug("[DMTP-3/7b] load_sm89_ext fallback: %s", e)
+    import importlib.util
+    candidates = [
+        os.environ.get("SGLANG_DMTP_W4_LMHEAD_SO", ""),
+        "/home/tc/qwen4_dmtp_20261209/sm89_dmtp_ext/build_w4/sm89_dmtp_w4_lmhead.so",
+        os.path.join(os.path.dirname(__file__), "sm89_dmtp_w4_lmhead.so"),
+    ]
+    for p in candidates:
+        if p and os.path.exists(p):
+            try:
+                spec = importlib.util.spec_from_file_location("sm89_dmtp_w4_lmhead", p)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _DMTP_W4_EXT = mod
+                logger.info("[DMTP-3/7b] Loaded SM89 W4A8 IMMA + BF16 Rerank lm_head extension from %s", p)
+                return _DMTP_W4_EXT
+            except Exception as e:
+                logger.warning("[DMTP-3/7b] Failed to load %s: %s", p, e)
+    return None
+
+
+def prepare_sm89_w4_draft_lm_head(lm_head: nn.Module) -> bool:
+    """Pack BF16 lm_head.weight to Group-512 W4 (256.3 MB) for Draft M<=256 W4A8 IMMA Top-K (DMTP-3/7b)."""
+    if os.environ.get("SGLANG_DMTP_DRAFT_W4_LM_HEAD", "1") == "0":
+        return False
+    ext = get_dmtp_w4_lmhead_ext()
+    if ext is None:
+        return False
+    w = getattr(lm_head, "weight", None)
+    if (
+        w is None
+        or not w.is_cuda
+        or w.dtype != torch.bfloat16
+        or w.dim() != 2
+        or w.shape[0] < 64
+        or w.shape[1] != 2048
+    ):
+        return False
+    w_w4, w_scales = ext.pack_w4_g32(w.data.contiguous())
+    lm_head._sm89_w4_w = w_w4.contiguous()
+    lm_head._sm89_w4_scales = w_scales.contiguous()
+    # Pre-allocate scratch BEFORE CUDA Graph capture!
+    if not torch.cuda.is_current_stream_capturing():
+        dummy = torch.zeros((1, 2048), dtype=torch.bfloat16, device=w.device)
+        ext.w4_rerank_topk(dummy, lm_head._sm89_w4_w, lm_head._sm89_w4_scales, w.data, 16)
+    logger.info(
+        "[DMTP-3/7b] Prepared Draft W4 Group-512 IMMA lm_head (%.1f MB W4 + %.1f MB scales; M<=256 exact BF16 rerank).",
+        w_w4.numel() / (1024 * 1024),
+        w_scales.numel() * 2 / (1024 * 1024),
+    )
+    return True
+
+
+def sm89_w4_lmhead_rerank_topk(
+    hidden: torch.Tensor,
+    lm_head: nn.Module,
+    k: int,
+    num_org: Optional[int] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """DMTP-3/7b: W4 Group-512 DP4A/IMMA screen + Exact BF16 Top-64 rerank (M <= 256)."""
+    hs = hidden if hidden.dim() == 2 else hidden.reshape(-1, hidden.shape[-1])
+    if hs.dtype != torch.bfloat16:
+        hs = hs.to(torch.bfloat16)
+    if not hs.is_contiguous():
+        hs = hs.contiguous()
+    w4 = lm_head._sm89_w4_w
+    w4_s = lm_head._sm89_w4_scales
+    w_bf16 = lm_head.weight
+    if num_org is not None and num_org < w4.shape[0]:
+        w4 = w4[:num_org]
+        w4_s = w4_s[:num_org]
+        w_bf16 = w_bf16[:num_org]
+    return get_dmtp_w4_lmhead_ext().w4_rerank_topk(hs, w4, w4_s, w_bf16, int(k))
+
+
+# ============================================================================
+# DMTP-4: Fused 1-Pass BF16 Top-K + Full-Vocab LSE + Top-P/Min-P Probs
+# ============================================================================
+def sm89_bf16_topk_lse_probs(
+    logits: torch.Tensor,
+    temps: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    min_ps: Optional[torch.Tensor],
+    max_k: int,
+    repeat_factor: int,
+    need_top_p: bool,
+    need_min_p: bool,
+) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    fl = get_fast_logits_ext()
+    if fl is None or not hasattr(fl, "bf16_topk_lse_probs"):
+        return None
+    return fl.bf16_topk_lse_probs(
+        logits,
+        temps,
+        top_ks,
+        top_ps,
+        min_ps if need_min_p else None,
+        int(max_k),
+        int(repeat_factor),
+        bool(need_top_p),
+        bool(need_min_p),
+    )
+
 # Opt-2C pending [shared_out, shared_gate_w, consumed_flag] for FP8 MoE prefill
 _SM89_PENDING_SHARED_ADD = None

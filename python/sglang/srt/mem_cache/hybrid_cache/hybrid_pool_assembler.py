@@ -1753,6 +1753,8 @@ def build_full_draft_pools(
     *,
     draft_kv_pool: Any,
     tree_cache: Any,
+    pool_name: PoolName = PoolName.DRAFT,
+    indexer_pool_name: PoolName = PoolName.DRAFT_INDEXER,
 ) -> tuple[list[SidecarPoolSpec], list[PoolEntry]]:
     """Build draft KV and its sidecars, whose indices follow target full KV."""
     from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
@@ -1817,13 +1819,13 @@ def build_full_draft_pools(
 
     specs = [
         SidecarPoolSpec(
-            pool_name=PoolName.DRAFT,
+            pool_name=pool_name,
             indices_from_pool=PoolName.KV,
         )
     ]
     entries = [
         build_pool_entry(
-            name=PoolName.DRAFT,
+            name=pool_name,
             host_pool=draft_host_pool,
             device_pool=pool,
             layer_mapping=draft_layer_mapping,
@@ -1835,10 +1837,10 @@ def build_full_draft_pools(
         indexer_host_pool = _build_sidecar_host_pool(
             config=sidecar, root=pool, root_host_pool=draft_host_pool
         )
-        specs.append(SidecarPoolSpec(PoolName.DRAFT_INDEXER, PoolName.KV))
+        specs.append(SidecarPoolSpec(indexer_pool_name, PoolName.KV))
         entries.append(
             build_pool_entry(
-                name=PoolName.DRAFT_INDEXER,
+                name=indexer_pool_name,
                 host_pool=indexer_host_pool,
                 device_pool=pool,
                 layer_mapping=sidecar.layer_mapping,
@@ -1964,35 +1966,46 @@ def build_hicache_draft_sidecars(
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 
-    assert len(draft_device_pools) == 1
-    draft_kv_pool = draft_device_pools[0]
-    router = draft_kv_pool.layer_router
-    if (
-        isinstance(draft_kv_pool, DeepSeekV4TokenToKVPool)
-        or draft_kv_pool.follows_target_swa_ids
-    ):
-        return build_swa_draft_pools(
-            draft_kv_pool=draft_kv_pool,
-            tree_cache=tree_cache,
-            target_window_host=target_window_host_pool(tree_cache),
-        )
-    if router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is None:
-        return build_full_draft_pools(
-            draft_kv_pool=draft_kv_pool, tree_cache=tree_cache
-        )
-    # A hybrid draft keeps full-attention layers next to its SWA layers;
-    # both must be restored or the draft reads stale KV after a hit.
-    specs, entries = build_swa_draft_pools(
-        draft_kv_pool=draft_kv_pool,
-        tree_cache=tree_cache,
-        target_window_host=target_window_host_pool(tree_cache),
-    )
-    if router.routes_to(IdSpaceKind.FULL):
-        full_specs, full_entries = build_full_draft_pools(
-            draft_kv_pool=router.view(IdSpaceKind.FULL), tree_cache=tree_cache
-        )
-        specs, entries = full_specs + specs, full_entries + entries
-    return specs, entries
+    assert 1 <= len(draft_device_pools) <= 2
+    all_specs: list[SidecarPoolSpec] = []
+    all_entries: list[PoolEntry] = []
+    for idx, draft_kv_pool in enumerate(draft_device_pools):
+        p_name = PoolName.DRAFT if idx == 0 else PoolName.DRAFT_MTP
+        idx_name = PoolName.DRAFT_INDEXER if idx == 0 else PoolName.DRAFT_MTP_INDEXER
+        router = draft_kv_pool.layer_router
+        if (
+            isinstance(draft_kv_pool, DeepSeekV4TokenToKVPool)
+            or draft_kv_pool.follows_target_swa_ids
+        ):
+            specs, entries = build_swa_draft_pools(
+                draft_kv_pool=draft_kv_pool,
+                tree_cache=tree_cache,
+                target_window_host=target_window_host_pool(tree_cache),
+            )
+        elif router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is None:
+            specs, entries = build_full_draft_pools(
+                draft_kv_pool=draft_kv_pool,
+                tree_cache=tree_cache,
+                pool_name=p_name,
+                indexer_pool_name=idx_name,
+            )
+        else:
+            specs, entries = build_swa_draft_pools(
+                draft_kv_pool=draft_kv_pool,
+                tree_cache=tree_cache,
+                target_window_host=target_window_host_pool(tree_cache),
+            )
+            if router.routes_to(IdSpaceKind.FULL):
+                full_specs, full_entries = build_full_draft_pools(
+                    draft_kv_pool=router.view(IdSpaceKind.FULL),
+                    tree_cache=tree_cache,
+                    pool_name=p_name,
+                    indexer_pool_name=idx_name,
+                )
+                specs, entries = full_specs + specs, full_entries + entries
+        all_specs.extend(specs)
+        all_entries.extend(entries)
+    return all_specs, all_entries
 
 
 _COMPONENT_HOST_ATTR: dict[ComponentType, tuple[str, str]] = {

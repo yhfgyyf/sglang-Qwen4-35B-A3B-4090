@@ -311,7 +311,12 @@ class BaseSpecWorker(ABC):
         draft_runners = self._draft_model_runners()
         if not draft_runners:
             return HiCacheDraftPlan()
-        draft_pools = tuple(runner.token_to_kv_pool for runner in draft_runners)
+        draft_pools = tuple(
+            runner.token_to_kv_pool.full_kv_pool
+            if getattr(runner.token_to_kv_pool, "_dmtp_swa_ring_mode", False)
+            else runner.token_to_kv_pool
+            for runner in draft_runners
+        )
         if any(runner.runner_ids.is_fused_draft for runner in draft_runners):
             from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
                 validate_fused_hicache_draft,
@@ -360,9 +365,13 @@ class BaseSpecWorker(ABC):
                 "The external linker supports one non-packed draft KV pool."
             )
 
-        # Preserve the legacy non-packed HiCache behavior: multi-layer
-        # EAGLE registers only the first draft runner as the sidecar.
-        sidecar_pools = draft_pools[:1]
+        # DMTP Shared-Radix registers both DFlash2 and Native QSA MTP sidecars;
+        # multi-layer EAGLE preserves legacy first-runner sidecar behavior.
+        sidecar_pools = (
+            draft_pools
+            if getattr(self, "_dmtp_bigram_radix", False)
+            else draft_pools[:1]
+        )
         _check_hicache_draft_dcp_layout(HiCacheDraftMode.SIDECAR, sidecar_pools)
         return HiCacheDraftPlan(
             mode=HiCacheDraftMode.SIDECAR,

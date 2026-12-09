@@ -383,7 +383,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                 "model.language_model.embed_tokens.weight",
             ):
                 param_name = "model.embed_tokens.weight"
-                if param_name in params_dict:
+                if param_name in params_dict and not params_dict[param_name].is_meta:
                     param = params_dict[param_name]
                     weight_loader = getattr(
                         param, "weight_loader", default_weight_loader

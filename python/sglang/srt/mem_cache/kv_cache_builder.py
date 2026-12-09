@@ -460,7 +460,13 @@ def build_kv_cache(
             if not get_parallel().dcp_enabled
             else token_to_kv_pool_allocator.page_size
         ),
-        is_eagle=spec_algorithm.is_eagle(),
+        is_eagle=(
+            spec_algorithm.is_eagle()
+            or getattr(tp_worker, "_dmtp_bigram_radix", False)
+        ),
+        allow_bigram_with_mamba=bool(
+            getattr(tp_worker, "_dmtp_bigram_radix", False)
+        ),
         tp_cache_group=get_dp_tp_group().cpu_group,
         attn_cp_cache_group=parallel.attn_cp_group.cpu_group,
         attn_tp_cache_group=parallel.attn_tp_group.cpu_group,

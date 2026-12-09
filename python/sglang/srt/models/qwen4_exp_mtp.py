@@ -62,13 +62,24 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             prefix=add_prefix("mtp", prefix),
             is_nextn=True,
         )
-        self.lm_head = ParallelLMHead(
-            config.vocab_size,
-            config.hidden_size,
-            quant_config=quant_config,
-            prefix=add_prefix("model.shared_head.head", prefix),
-            use_attn_tp_group=get_parallel().enable_dp_lm_head,
-        )
+        import os as _os
+        if _os.environ.get("SGLANG_DMTP_MTP_META_SHARED") == "1":
+            with torch.device("meta"):
+                self.lm_head = ParallelLMHead(
+                    config.vocab_size,
+                    config.hidden_size,
+                    quant_config=quant_config,
+                    prefix=add_prefix("model.shared_head.head", prefix),
+                    use_attn_tp_group=get_parallel().enable_dp_lm_head,
+                )
+        else:
+            self.lm_head = ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                quant_config=quant_config,
+                prefix=add_prefix("model.shared_head.head", prefix),
+                use_attn_tp_group=get_parallel().enable_dp_lm_head,
+            )
         self.logits_processor = LogitsProcessor(config)
 
     def _init_pre_fc_norms(self, config: PretrainedConfig) -> None:
@@ -174,7 +185,10 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             # Mirror LogitsProcessor: the graph path selects rows via
             # spec_info.select_index and the worker no longer re-indexes them.
             select_index = forward_batch.spec_info.select_index
-            if select_index is not None:
+            if (
+                select_index is not None
+                and hc_hidden_states.shape[0] != select_index.shape[0]
+            ):
                 hc_hidden_states = hc_hidden_states[select_index]
         elif (
             forward_batch.extend_seq_lens is not None
@@ -205,23 +219,59 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             if not forward_batch.forward_mode.is_idle():
                 hidden_states = self._mtp_input_fusion(input_embeds, hidden_states)
 
-            with get_global_expert_distribution_recorder().disable_this_region():
-                model_output = self.model(
-                    input_ids,
-                    positions,
-                    forward_batch,
-                    hidden_states,
+            if getattr(self, "_dmtp_prefill_kv_only", False):
+                from sglang.srt.speculative.dmtp_qsa_kv_only import forward_kv_only
+
+                return forward_kv_only(self, positions, forward_batch, hidden_states)
+
+            last_tok_out = None
+            if (
+                getattr(self, "_dmtp_last_token_decode", False)
+                and forward_batch.forward_mode.is_draft_extend_v2()
+                and not forward_batch.forward_mode.is_idle()
+            ):
+                from sglang.srt.speculative.dmtp_qsa_last_token import (
+                    forward_last_token_decode,
                 )
 
-            hc_hidden_states = None
-            if isinstance(model_output, tuple):
-                hidden_states, hc_hidden_states = model_output
-            else:
-                hidden_states = model_output
+                with get_global_expert_distribution_recorder().disable_this_region():
+                    last_tok_out = forward_last_token_decode(
+                        self, positions, forward_batch, hidden_states
+                    )
 
-        logits_output = self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
-        )
+            if last_tok_out is not None:
+                hidden_states, hc_hidden_states = last_tok_out
+            else:
+                with get_global_expert_distribution_recorder().disable_this_region():
+                    model_output = self.model(
+                        input_ids,
+                        positions,
+                        forward_batch,
+                        hidden_states,
+                    )
+
+                hc_hidden_states = None
+                if isinstance(model_output, tuple):
+                    hidden_states, hc_hidden_states = model_output
+                else:
+                    hidden_states = model_output
+
+        if last_tok_out is not None and not getattr(self.logits_processor, "enabled", False):
+            # Non-hidden-only path: hidden_states is already [B, H]; pass 0..B-1 select_index
+            fb_sel = copy.copy(forward_batch)
+            si_sel = copy.copy(forward_batch.spec_info)
+            si_sel.select_index = torch.arange(
+                hidden_states.shape[0], device=hidden_states.device, dtype=torch.int64
+            )
+            fb_sel.spec_info = si_sel
+            sel = forward_batch.spec_info.select_index.long().clamp(0, input_ids.shape[0] - 1)
+            logits_output = self.logits_processor(
+                input_ids.index_select(0, sel), hidden_states, self.lm_head, fb_sel
+            )
+        else:
+            logits_output = self.logits_processor(
+                input_ids, hidden_states, self.lm_head, forward_batch
+            )
         self._set_hc_logits_hidden_states(
             logits_output, hc_hidden_states, forward_batch
         )

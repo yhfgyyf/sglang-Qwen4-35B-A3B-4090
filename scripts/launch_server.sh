@@ -1,16 +1,29 @@
 #!/usr/bin/env bash
-# Optimized single RTX 4090 48GB launcher for Qwen4-35B-A3B (NVFP4 & FP8, auto-detected)
-# Includes: 18 zero-spill SM89 CUDA extensions + FI-SM89-Opt FlashInfer SM89 GDN + DFlash2-FP8 + ReplaySSM v8 + Lazy Fold
+# Optimized single RTX 4090 48GB launcher for Qwen4-35B-A3B (NVFP4 & FP8, DFlash2 & DMTP auto-detected)
+# Includes: 19 zero-spill SM89 CUDA extensions + DMTP-1..7 extreme SM89 kernels + FI-SM89-Opt GDN + ReplaySSM v8
 set -euo pipefail
 
 MODEL_PATH="${MODEL_PATH:-/path/to/Qwen4-35B-A3B-NVFP4}"
-DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:-/path/to/Qwen4-35B-A3B-Dflash2-FP8}"
+DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:-/path/to/Qwen4-35B-A3B-DMTP-FP8}"
 QUANT_MODE="${QUANT_MODE:-auto}" # auto | nvfp4 | fp8
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-30000}"
 CHUNK_SIZE="${CHUNK_SIZE:-8192}"
 DISABLE_RADIX_CACHE="${DISABLE_RADIX_CACHE:-0}"
 HOST_KV_SLOTS="${HOST_KV_SLOTS:-1048576}"
+
+# Auto-detect DMTP vs legacy DFlash2 draft checkpoint (override via SPEC_MODE=dmtp|dflash2)
+SPEC_MODE="${SPEC_MODE:-auto}" # auto | dmtp | dflash2
+IS_DMTP=0
+if [[ "${SPEC_MODE}" == "dmtp" ]]; then
+  IS_DMTP=1
+elif [[ "${SPEC_MODE}" == "dflash2" ]]; then
+  IS_DMTP=0
+elif [[ -f "${DRAFT_MODEL_PATH}/config.json" ]] && grep -qiE '"mtp_prefix"\s*:\s*true|"mtp_t1_residual"\s*:\s*true|mtp_prefix_conditioner|frozen_t1_lowrank_rmsnorm' "${DRAFT_MODEL_PATH}/config.json"; then
+  IS_DMTP=1
+elif [[ "${DRAFT_MODEL_PATH,,}" == *"dmtp"* ]]; then
+  IS_DMTP=1
+fi
 
 # Auto-detect NVFP4 vs FP8 checkpoint
 IS_NVFP4=0
@@ -28,11 +41,17 @@ fi
 
 if [[ "${IS_NVFP4}" == "1" ]]; then
   SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen4-35B-A3B-NVFP4}"
-  MEM_FRAC="${MEM_FRAC:-0.91}"
+  if [[ "${IS_DMTP}" == "1" ]]; then
+    MEM_FRAC="${MEM_FRAC:-0.89}"
+    DRAFT_KV_DTYPE="${DRAFT_KV_DTYPE:-fp8_e4m3}"
+  else
+    MEM_FRAC="${MEM_FRAC:-0.91}"
+    DRAFT_KV_DTYPE="${DRAFT_KV_DTYPE:-bfloat16}"
+  fi
   MAX_REQS="${MAX_REQS:-32}"
   MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-128}"
   ENABLE_HICACHE="${ENABLE_HICACHE:-0}"
-  HICACHE_RATIO="${HICACHE_RATIO:-2.0}"
+  HICACHE_RATIO="${HICACHE_RATIO:-1.5}"
   CG_BS_DECODE=(1 2 4 6 8 10 16 24 32)
   export SGLANG_QWEN4_SM89_MOE="${SGLANG_QWEN4_SM89_MOE:-0}"
   export SGLANG_QWEN4_SM89_MOE_V5="${SGLANG_QWEN4_SM89_MOE_V5:-0}"
@@ -44,7 +63,13 @@ if [[ "${IS_NVFP4}" == "1" ]]; then
   export SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT="${SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT:-0}"
 else
   SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen4-35B-A3B-FP8}"
-  MEM_FRAC="${MEM_FRAC:-0.93}"
+  if [[ "${IS_DMTP}" == "1" ]]; then
+    MEM_FRAC="${MEM_FRAC:-0.93}"
+    DRAFT_KV_DTYPE="${DRAFT_KV_DTYPE:-fp8_e4m3}"
+  else
+    MEM_FRAC="${MEM_FRAC:-0.93}"
+    DRAFT_KV_DTYPE="${DRAFT_KV_DTYPE:-bfloat16}"
+  fi
   MAX_REQS="${MAX_REQS:-10}"
   MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-48}"
   ENABLE_HICACHE="${ENABLE_HICACHE:-1}"
@@ -58,6 +83,22 @@ else
   export SGLANG_QWEN4_SM89_MOE_8TOK="${SGLANG_QWEN4_SM89_MOE_8TOK:-1}"
   export SGLANG_QWEN4_SM89_NVFP4_MOE="${SGLANG_QWEN4_SM89_NVFP4_MOE:-0}"
   export SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT="${SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT:-1}"
+fi
+
+# DMTP-1..7 SM89 Extreme Optimizations + VRAM Fixes 1-6 (auto-enabled for DMTP; Target stays 100% lossless)
+if [[ "${IS_DMTP}" == "1" ]]; then
+  export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN="${SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN:-1}"
+  export SGLANG_DMTP_LAST_TOKEN_MTP="${SGLANG_DMTP_LAST_TOKEN_MTP:-1}"
+  export SGLANG_DMTP_MTP_MOE_QUANT="${SGLANG_DMTP_MTP_MOE_QUANT:-fp8}"
+  export SGLANG_DMTP_DRAFT_W4_LM_HEAD="${SGLANG_DMTP_DRAFT_W4_LM_HEAD:-1}"
+  export SGLANG_DMTP_TARGET_SPARSE_VERIFY="${SGLANG_DMTP_TARGET_SPARSE_VERIFY:-1}"
+  export SGLANG_DMTP_GQA_SPLITKV="${SGLANG_DMTP_GQA_SPLITKV:-1}"
+  export SGLANG_DMTP_DRAFT_FUSIONS="${SGLANG_DMTP_DRAFT_FUSIONS:-1}"
+  export SGLANG_DMTP_MTP_KV_SPLIT="${SGLANG_DMTP_MTP_KV_SPLIT:-1}"
+  export SGLANG_DMTP_DIRECT_VERIFY_KV="${SGLANG_DMTP_DIRECT_VERIFY_KV:-1}"
+  export SGLANG_DMTP_MTP_MATCH_TARGET_KV="${SGLANG_DMTP_MTP_MATCH_TARGET_KV:-1}"
+  export SGLANG_DMTP_SPARSE_ACCEPT="${SGLANG_DMTP_SPARSE_ACCEPT:-1}"
+  export SGLANG_DMTP_HYBRID_SWA_RING="${SGLANG_DMTP_HYBRID_SWA_RING:-1}"
 fi
 
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
@@ -161,7 +202,7 @@ exec python3 -m sglang.launch_server \
   --speculative-algorithm DFLASH \
   --speculative-draft-model-path "${DRAFT_MODEL_PATH}" \
   --speculative-num-draft-tokens 8 \
-  --speculative-draft-kv-cache-dtype bfloat16 \
+  --speculative-draft-kv-cache-dtype "${DRAFT_KV_DTYPE}" \
   --reasoning-parser qwen4 \
   --tool-call-parser qwen4 \
   --enable-metrics \

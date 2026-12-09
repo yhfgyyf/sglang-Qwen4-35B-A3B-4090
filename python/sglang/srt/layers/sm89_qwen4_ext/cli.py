@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -98,13 +99,35 @@ def _detect_nvfp4(model_path: str, quant_mode: str) -> bool:
     return "nvfp4" in model_path.lower()
 
 
+def _detect_dmtp(draft_model_path: str, spec_mode: str) -> bool:
+    if spec_mode == "dmtp":
+        return True
+    if spec_mode == "dflash2":
+        return False
+    cfg_path = Path(draft_model_path) / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8", errors="ignore"))
+            dcfg = cfg.get("dflash_config") or {}
+            if (
+                dcfg.get("mtp_prefix")
+                or dcfg.get("mtp_t1_residual")
+                or dcfg.get("mtp")
+                or dcfg.get("mtp_injection_mode")
+            ):
+                return True
+        except Exception:
+            pass
+    return "dmtp" in draft_model_path.lower()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sglang-qwen4-4090",
         description=(
             "Launch Qwen4-35B-A3B (NVFP4 or FP8, auto-detected) on single RTX 4090 48GB "
-            "with 18 SM89 CUDA extensions, FI-SM89-Opt FlashInfer SM89 GDN, ReplaySSM v8 + Lazy Fold, "
-            "DFlash2-FP8, and NVFP4 Radix Prefix Cache / Memory HiCache."
+            "with 19 SM89 CUDA extensions, FI-SM89-Opt FlashInfer SM89 GDN, ReplaySSM v8 + Lazy Fold, "
+            "DMTP-FP8 or DFlash2-FP8 speculative decoding (auto-detected), and native NVFP4 Radix Prefix Cache / Memory HiCache."
         ),
     )
     parser.add_argument(
@@ -115,13 +138,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--draft-model-path",
         required=True,
-        help="Path to Qwen4-35B-A3B-Dflash2-FP8 weights",
+        help="Path to Qwen4-35B-A3B-DMTP-FP8 (recommended) or Qwen4-35B-A3B-Dflash2-FP8 draft weights",
     )
     parser.add_argument(
         "--quant-mode",
         choices=["auto", "nvfp4", "fp8"],
         default="auto",
         help="Target checkpoint format (default: auto-detect from hf_quant_config.json / model path)",
+    )
+    parser.add_argument(
+        "--spec-mode",
+        choices=["auto", "dmtp", "dflash2"],
+        default="auto",
+        help="Speculative draft mode (default: auto-detect DMTP vs DFlash2 from draft config.json)",
+    )
+    parser.add_argument(
+        "--draft-kv-cache-dtype",
+        default=None,
+        help="Draft KV cache dtype (default: fp8_e4m3 for DMTP, bfloat16 for DFlash2)",
     )
     parser.add_argument("--served-model-name", default=None)
     parser.add_argument("--host", default="0.0.0.0")
@@ -130,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
         "--mem-fraction-static",
         type=float,
         default=None,
-        help="Static GPU memory fraction (default: 0.91 for NVFP4, 0.93 for FP8)",
+        help="Static GPU memory fraction (default: 0.89 NVFP4-DMTP, 0.91 NVFP4-DFlash2, 0.93 FP8)",
     )
     parser.add_argument("--chunked-prefill-size", type=int, default=8192)
     parser.add_argument(
@@ -149,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
         "--hicache-ratio",
         type=float,
         default=None,
-        help="Host RAM HiCache ratio vs GPU KV (default: 0.0 for NVFP4 [2.29M pure VRAM], 3.0 for FP8 [2.66M L1+L2])",
+        help="Host RAM HiCache ratio vs GPU KV (default: 0.0 for NVFP4, 3.0 for FP8)",
     )
     parser.add_argument(
         "--disable-radix-cache",
@@ -166,14 +200,19 @@ def main(argv: list[str] | None = None) -> int:
     args, extra_args = parser.parse_known_args(argv)
 
     is_nvfp4 = _detect_nvfp4(args.model_path, args.quant_mode)
+    is_dmtp = _detect_dmtp(args.draft_model_path, args.spec_mode)
 
     served_model_name = args.served_model_name or (
         "Qwen4-35B-A3B-NVFP4" if is_nvfp4 else "Qwen4-35B-A3B-FP8"
     )
+    default_mem_frac = (0.89 if is_dmtp else 0.91) if is_nvfp4 else 0.93
     mem_fraction_static = (
         args.mem_fraction_static
         if args.mem_fraction_static is not None
-        else (0.91 if is_nvfp4 else 0.93)
+        else default_mem_frac
+    )
+    draft_kv_cache_dtype = args.draft_kv_cache_dtype or (
+        "fp8_e4m3" if is_dmtp else "bfloat16"
     )
     max_running_requests = (
         args.max_running_requests
@@ -194,6 +233,19 @@ def main(argv: list[str] | None = None) -> int:
     env = os.environ.copy()
     for k, v in DEFAULT_SM89_SHARED_ENV.items():
         env.setdefault(k, v)
+    if is_dmtp:
+        env.setdefault("SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN", "1")
+        env.setdefault("SGLANG_DMTP_LAST_TOKEN_MTP", "1")
+        env.setdefault("SGLANG_DMTP_MTP_MOE_QUANT", "fp8")
+        env.setdefault("SGLANG_DMTP_DRAFT_W4_LM_HEAD", "1")
+        env.setdefault("SGLANG_DMTP_TARGET_SPARSE_VERIFY", "1")
+        env.setdefault("SGLANG_DMTP_GQA_SPLITKV", "1")
+        env.setdefault("SGLANG_DMTP_DRAFT_FUSIONS", "1")
+        env.setdefault("SGLANG_DMTP_MTP_KV_SPLIT", "1")
+        env.setdefault("SGLANG_DMTP_DIRECT_VERIFY_KV", "1")
+        env.setdefault("SGLANG_DMTP_MTP_MATCH_TARGET_KV", "1")
+        env.setdefault("SGLANG_DMTP_SPARSE_ACCEPT", "1")
+        env.setdefault("SGLANG_DMTP_HYBRID_SWA_RING", "1")
     if is_nvfp4:
         env.setdefault("SGLANG_QWEN4_SM89_MOE", "0")
         env.setdefault("SGLANG_QWEN4_SM89_MOE_V5", "0")
@@ -317,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
         "--speculative-num-draft-tokens",
         "8",
         "--speculative-draft-kv-cache-dtype",
-        "bfloat16",
+        draft_kv_cache_dtype,
         "--reasoning-parser",
         "qwen4",
         "--tool-call-parser",

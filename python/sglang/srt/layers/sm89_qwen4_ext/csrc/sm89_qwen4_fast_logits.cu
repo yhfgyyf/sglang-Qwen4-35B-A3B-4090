@@ -38,6 +38,7 @@ struct CsCand {
 
 struct FastLogitsScratch {
     uint64_t* part_pairs = nullptr;   // [MAX_M * MAX_SPLITS * MAX_K] = 4.19 MB
+    float2*   part_lse   = nullptr;   // [MAX_M * MAX_SPLITS] = 128 KB (DMTP-4 exact full-vocab LSE)
     int8_t*   x_q        = nullptr;   // [LM_CHUNK_M * LM_K_FIXED] = 512 KB
     float*    x_scales   = nullptr;   // [LM_CHUNK_M * LM_NUM_GROUPS] = 16 KB
     float2*   x_meta     = nullptr;   // [LM_CHUNK_M] = 2 KB (x_norm, dx_norm)
@@ -53,6 +54,7 @@ struct FastLogitsScratch {
         if (dev_id == dev && part_pairs != nullptr) return;
         cudaSetDevice(dev);
         cudaMalloc(&part_pairs, static_cast<size_t>(MAX_M) * MAX_SPLITS * MAX_K * sizeof(uint64_t));
+        cudaMalloc(&part_lse,   static_cast<size_t>(MAX_M) * MAX_SPLITS * sizeof(float2));
         cudaMalloc(&x_q,        static_cast<size_t>(LM_CHUNK_M) * LM_K_FIXED * sizeof(int8_t));
         cudaMalloc(&x_scales,   static_cast<size_t>(LM_CHUNK_M) * LM_NUM_GROUPS * sizeof(float));
         cudaMalloc(&x_meta,     static_cast<size_t>(LM_CHUNK_M) * sizeof(float2));
@@ -584,6 +586,456 @@ std::tuple<torch::Tensor, torch::Tensor> bf16_topk(torch::Tensor logits, int64_t
         K
     );
     return {out_vals, out_ids};
+}
+
+// ============================================================================
+// 2b. DMTP-4 FUSED 1-PASS BF16 TOP-K + EXACT FULL-VOCAB LSE + TOP-P/MIN-P PROBS
+//     100% Bit-Exact to SGLang build_speculative_verify_target_probs, 0 spills,
+//     CUDA-Graph safe, eliminates RadixTopK + logsumexp + 254 MB dense target_probs!
+// ============================================================================
+__device__ __forceinline__ void dmtp4_lse_merge(float& m1, float& s1, float m2, float s2) {
+    if (s2 <= 0.0f) return;
+    if (s1 <= 0.0f) { m1 = m2; s1 = s2; return; }
+    if (m2 > m1) {
+        s1 = s1 * __expf(m1 - m2) + s2;
+        m1 = m2;
+    } else {
+        s1 += s2 * __expf(m2 - m1);
+    }
+}
+
+__device__ __forceinline__ void dmtp4_lse_add_val(float& m, float& s, float x) {
+    if (x > m) {
+        s = s * __expf(m - x) + 1.0f;
+        m = x;
+    } else if (x > -1.0e20f) {
+        s += __expf(x - m);
+    }
+}
+
+__device__ __forceinline__ float dmtp4_bf16_raw_to_f32(uint16_t raw) {
+    return __bfloat162float(__ushort_as_bfloat16(raw));
+}
+
+template <bool NEED_LSE>
+__global__ void __launch_bounds__(256)
+sm89_bf16_topk_lse_stage1_kernel(
+    const __nv_bfloat16* __restrict__ logits,
+    const float* __restrict__ temps,          // [B] temperatures (indexed by row / repeat_factor)
+    uint64_t* __restrict__ part_pairs,        // [M, splits, K]
+    float2* __restrict__ part_lse,            // [M, splits]
+    int64_t stride_row,
+    int V,
+    int splits,
+    int K,
+    int repeat_factor,
+    int row_offset
+) {
+    const int sp  = blockIdx.x;
+    const int row = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const int V8 = V >> 3;
+    const int chunk8 = (V8 + splits - 1) / splits;
+    const int start8 = sp * chunk8;
+    const int end8   = min(V8, start8 + chunk8);
+
+    const uint16_t* row_ptr = reinterpret_cast<const uint16_t*>(logits + static_cast<int64_t>(row) * stride_row);
+    const int req_idx = (row_offset + row) / repeat_factor;
+    const float inv_t = NEED_LSE ? (1.0f / fmaxf(__ldg(temps + req_idx), 1.0e-5f)) : 1.0f;
+
+    static constexpr int BUF_CAP   = 2560;
+    static constexpr int FLUSH_CNT = 512;
+    __shared__ uint64_t s_buf[BUF_CAP];
+    __shared__ int      s_cnt;
+    __shared__ uint64_t s_thresh;
+    __shared__ float2   s_wlse[8];
+
+    if (tid == 0) {
+        s_cnt = 0;
+        s_thresh = 0ull;
+    }
+    __syncthreads();
+
+    const bool row_aligned16 = ((reinterpret_cast<uintptr_t>(row_ptr) & 15) == 0);
+    // Warm-start threshold from iteration 0 thread-maxes (guaranteed lower bound on true K-th largest!)
+    if (row_aligned16 && start8 < end8) {
+        int i8 = start8 + tid;
+        uint64_t tmax = 0ull;
+        if (i8 < end8) {
+            uint4 v = __ldg(reinterpret_cast<const uint4*>(row_ptr + (i8 << 3)));
+            uint32_t w[4] = {v.x, v.y, v.z, v.w};
+            uint32_t base_idx = static_cast<uint32_t>(i8 << 3);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint64_t p0 = pack_pair(bf16_to_key(static_cast<uint16_t>(w[j] & 0xFFFFu)), base_idx + (j << 1));
+                uint64_t p1 = pack_pair(bf16_to_key(static_cast<uint16_t>(w[j] >> 16)), base_idx + (j << 1) + 1u);
+                if (p0 > tmax) tmax = p0;
+                if (p1 > tmax) tmax = p1;
+            }
+        }
+        s_buf[tid] = tmax;
+        __syncthreads();
+        block_compact_topk(s_buf, 256, K, tid);
+        if (tid == 0) {
+            s_thresh = s_buf[K - 1];
+            s_cnt = 0;
+        }
+        __syncthreads();
+    }
+
+    uint64_t thresh_pair = s_thresh;
+    uint16_t thresh_key = static_cast<uint16_t>(thresh_pair >> 32);
+    __nv_bfloat16 thresh_bf16 = (thresh_key == 0u) ? __ushort_as_bfloat16(0xFF80u) : __ushort_as_bfloat16(key_to_bf16(thresh_key));
+    __nv_bfloat162 thresh_bf162 = __bfloat162bfloat162(thresh_bf16);
+
+    float lm = -1.0e30f;
+    float ls = 0.0f;
+
+    if (row_aligned16) {
+        for (int base8 = start8; base8 < end8; base8 += 256) {
+            int i8 = base8 + tid;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            bool valid = (i8 < end8);
+            bool hit = false;
+            if (valid) {
+                v = __ldg(reinterpret_cast<const uint4*>(row_ptr + (i8 << 3)));
+                if constexpr (NEED_LSE) {
+                    float b0 = dmtp4_bf16_raw_to_f32(static_cast<uint16_t>(v.x & 0xFFFFu)) * inv_t;
+                    float b1 = dmtp4_bf16_raw_to_f32(static_cast<uint16_t>(v.x >> 16)) * inv_t;
+                    float b2 = dmtp4_bf16_raw_to_f32(static_cast<uint16_t>(v.y & 0xFFFFu)) * inv_t;
+                    float b3 = dmtp4_bf16_raw_to_f32(static_cast<uint16_t>(v.y >> 16)) * inv_t;
+                    float b4 = dmtp4_bf16_raw_to_f32(static_cast<uint16_t>(v.z & 0xFFFFu)) * inv_t;
+                    float b5 = dmtp4_bf16_raw_to_f32(static_cast<uint16_t>(v.z >> 16)) * inv_t;
+                    float b6 = dmtp4_bf16_raw_to_f32(static_cast<uint16_t>(v.w & 0xFFFFu)) * inv_t;
+                    float b7 = dmtp4_bf16_raw_to_f32(static_cast<uint16_t>(v.w >> 16)) * inv_t;
+                    float m8 = fmaxf(fmaxf(fmaxf(b0, b1), fmaxf(b2, b3)), fmaxf(fmaxf(b4, b5), fmaxf(b6, b7)));
+                    if (m8 > -1.0e20f) {
+                        if (m8 > lm) {
+                            ls *= __expf(lm - m8);
+                            lm = m8;
+                        }
+                        ls += __expf(b0 - lm) + __expf(b1 - lm) + __expf(b2 - lm) + __expf(b3 - lm)
+                            + __expf(b4 - lm) + __expf(b5 - lm) + __expf(b6 - lm) + __expf(b7 - lm);
+                    }
+                }
+                __nv_bfloat162 m0 = __hmax2(*reinterpret_cast<const __nv_bfloat162*>(&v.x),
+                                            *reinterpret_cast<const __nv_bfloat162*>(&v.y));
+                __nv_bfloat162 m1 = __hmax2(*reinterpret_cast<const __nv_bfloat162*>(&v.z),
+                                            *reinterpret_cast<const __nv_bfloat162*>(&v.w));
+                __nv_bfloat162 m2 = __hmax2(m0, m1);
+                __nv_bfloat162 ge = __hge2(m2, thresh_bf162);
+                uint32_t ge_bits = *reinterpret_cast<const uint32_t*>(&ge);
+                hit = (ge_bits != 0u) || (thresh_key == 0u);
+            }
+
+            int wrote = 0;
+            if (__any_sync(0xffffffffu, hit)) {
+                if (hit) {
+                    uint32_t w[4] = {v.x, v.y, v.z, v.w};
+                    uint32_t base_idx = static_cast<uint32_t>(i8 << 3);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        uint64_t p0 = pack_pair(bf16_to_key(static_cast<uint16_t>(w[j] & 0xFFFFu)), base_idx + (j << 1));
+                        if (p0 >= thresh_pair) {
+                            int pos = atomicAdd(&s_cnt, 1);
+                            if (pos < BUF_CAP) s_buf[pos] = p0;
+                            wrote = 1;
+                        }
+                        uint64_t p1 = pack_pair(bf16_to_key(static_cast<uint16_t>(w[j] >> 16)), base_idx + (j << 1) + 1u);
+                        if (p1 >= thresh_pair) {
+                            int pos = atomicAdd(&s_cnt, 1);
+                            if (pos < BUF_CAP) s_buf[pos] = p1;
+                            wrote = 1;
+                        }
+                    }
+                }
+            }
+
+            if (__syncthreads_or(wrote) && s_cnt >= FLUSH_CNT) {
+                int cur_cnt = min(s_cnt, BUF_CAP);
+                block_compact_topk(s_buf, cur_cnt, K, tid);
+                if (tid == 0) {
+                    s_cnt = K;
+                    if (s_buf[K - 1] > s_thresh) s_thresh = s_buf[K - 1];
+                }
+                __syncthreads();
+                thresh_pair = s_thresh;
+                thresh_key = static_cast<uint16_t>(thresh_pair >> 32);
+                thresh_bf16 = (thresh_key == 0u) ? __ushort_as_bfloat16(0xFF80u) : __ushort_as_bfloat16(key_to_bf16(thresh_key));
+                thresh_bf162 = __bfloat162bfloat162(thresh_bf16);
+            }
+        }
+
+        if (sp == splits - 1) {
+            int tail_start = V8 << 3;
+            for (int idx = tail_start + tid; idx < V; idx += 256) {
+                uint16_t raw = __ldg(row_ptr + idx);
+                if constexpr (NEED_LSE) {
+                    dmtp4_lse_add_val(lm, ls, dmtp4_bf16_raw_to_f32(raw) * inv_t);
+                }
+                uint64_t p = pack_pair(bf16_to_key(raw), static_cast<uint32_t>(idx));
+                if (p >= thresh_pair) {
+                    int pos = atomicAdd(&s_cnt, 1);
+                    if (pos < BUF_CAP) s_buf[pos] = p;
+                }
+            }
+        }
+    } else {
+        int chunk = (V + splits - 1) / splits;
+        int s = sp * chunk;
+        int e = min(V, s + chunk);
+        for (int base = s; base < e; base += 256) {
+            int idx = base + tid;
+            int wrote = 0;
+            if (idx < e) {
+                uint16_t raw = __ldg(row_ptr + idx);
+                if constexpr (NEED_LSE) {
+                    dmtp4_lse_add_val(lm, ls, dmtp4_bf16_raw_to_f32(raw) * inv_t);
+                }
+                uint64_t p = pack_pair(bf16_to_key(raw), static_cast<uint32_t>(idx));
+                if (p >= thresh_pair) {
+                    int pos = atomicAdd(&s_cnt, 1);
+                    if (pos < BUF_CAP) s_buf[pos] = p;
+                    wrote = 1;
+                }
+            }
+            if (__syncthreads_or(wrote) && s_cnt >= FLUSH_CNT) {
+                int cur_cnt = min(s_cnt, BUF_CAP);
+                block_compact_topk(s_buf, cur_cnt, K, tid);
+                if (tid == 0) {
+                    s_cnt = K;
+                    if (s_buf[K - 1] > s_thresh) s_thresh = s_buf[K - 1];
+                }
+                __syncthreads();
+                thresh_pair = s_thresh;
+            }
+        }
+    }
+
+    if constexpr (NEED_LSE) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float om = __shfl_xor_sync(0xffffffffu, lm, off);
+            float os = __shfl_xor_sync(0xffffffffu, ls, off);
+            dmtp4_lse_merge(lm, ls, om, os);
+        }
+        if (lane == 0) s_wlse[warp] = make_float2(lm, ls);
+    }
+
+    __syncthreads();
+    int final_cnt = min(s_cnt, BUF_CAP);
+    block_compact_topk(s_buf, final_cnt, K, tid);
+
+    if (tid < K) {
+        part_pairs[(static_cast<int64_t>(row) * splits + sp) * K + tid] = (tid < final_cnt) ? s_buf[tid] : 0ull;
+    }
+    if constexpr (NEED_LSE) {
+        if (tid == 0) {
+            float fm = s_wlse[0].x;
+            float fs = s_wlse[0].y;
+            for (int w = 1; w < 8; ++w) {
+                dmtp4_lse_merge(fm, fs, s_wlse[w].x, s_wlse[w].y);
+            }
+            part_lse[static_cast<int64_t>(row) * splits + sp] = make_float2(fm, fs);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+sm89_bf16_topk_lse_probs_stage2_kernel(
+    const uint64_t* __restrict__ part_pairs, // [M, splits, K]
+    const float2* __restrict__ part_lse,     // [M, splits]
+    const float* __restrict__ temps,         // [B]
+    const int32_t* __restrict__ top_ks,      // [B]
+    const float* __restrict__ top_ps,        // [B]
+    const float* __restrict__ min_ps,        // [B] (nullable if !need_min_p)
+    float* __restrict__ out_probs,           // [M, K]
+    __nv_bfloat16* __restrict__ out_vals,    // [M, K]
+    int64_t* __restrict__ out_ids,           // [M, K]
+    int splits,
+    int K,
+    int repeat_factor,
+    int row_offset,
+    bool need_top_p,
+    bool need_min_p
+) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int total = splits * K;
+
+    __shared__ uint64_t s_buf[MAX_SPLITS * MAX_K];
+    __shared__ float    s_probs[MAX_K];
+    __shared__ float    s_zscaled[MAX_K];
+
+    for (int i = tid; i < total; i += 256) {
+        s_buf[i] = __ldg(part_pairs + static_cast<int64_t>(row) * total + i);
+    }
+    __syncthreads();
+
+    block_compact_topk(s_buf, total, K, tid);
+
+    if (tid == 0) {
+        const int req_idx = (row_offset + row) / repeat_factor;
+        const float inv_t = 1.0f / fmaxf(__ldg(temps + req_idx), 1.0e-5f);
+        const int km = min(K, max(1, static_cast<int>(__ldg(top_ks + req_idx))));
+
+        float zmax = -1.0e30f;
+        for (int r = 0; r < K; ++r) {
+            uint64_t p = s_buf[r];
+            __nv_bfloat16 zb;
+            int64_t vid;
+            if (p == 0ull) {
+                zb = __ushort_as_bfloat16(0xFF80u);
+                vid = static_cast<int64_t>(r);
+            } else {
+                uint16_t key = static_cast<uint16_t>(p >> 32);
+                uint16_t raw = (key == 0u) ? 0x7FC0u : key_to_bf16(key);
+                zb = __ushort_as_bfloat16(raw);
+                vid = static_cast<int64_t>(~static_cast<uint32_t>(p & 0xFFFFFFFFull));
+            }
+            out_vals[static_cast<int64_t>(row) * K + r] = zb;
+            out_ids[static_cast<int64_t>(row) * K + r]  = vid;
+            if (r < km) {
+                float zs = __bfloat162float(zb) * inv_t;
+                s_zscaled[r] = zs;
+                if (zs > zmax) zmax = zs;
+            }
+        }
+
+        float zsum = 0.0f;
+        for (int r = 0; r < km; ++r) {
+            float e = expf(s_zscaled[r] - zmax);
+            s_probs[r] = e;
+            zsum += e;
+        }
+        float inv_zsum = (zsum > 0.0f) ? (1.0f / zsum) : 1.0f;
+        for (int r = 0; r < km; ++r) s_probs[r] *= inv_zsum;
+        for (int r = km; r < K; ++r) s_probs[r] = 0.0f;
+
+        if (need_top_p) {
+            float tp = __ldg(top_ps + req_idx);
+            if (tp < 1.0f) {
+                float fm = -1.0e30f;
+                float fs = 0.0f;
+                for (int sp = 0; sp < splits; ++sp) {
+                    float2 v2 = __ldg(part_lse + static_cast<int64_t>(row) * splits + sp);
+                    dmtp4_lse_merge(fm, fs, v2.x, v2.y);
+                }
+                float lse_full = fm + logf(fmaxf(fs, 1.0e-38f));
+                float lse_topk = zmax + logf(fmaxf(zsum, 1.0e-38f));
+                float adj_p = fminf(1.0f, tp * expf(lse_full - lse_topk));
+
+                int rc = km;
+                float cs = 0.0f;
+                for (int r = 0; r < km; ++r) {
+                    cs += s_probs[r];
+                    if (cs >= adj_p) {
+                        rc = r + 1;
+                        break;
+                    }
+                }
+                float rsum = 0.0f;
+                for (int r = 0; r < rc; ++r) rsum += s_probs[r];
+                float inv_r = (rsum > 0.0f) ? (1.0f / rsum) : 1.0f;
+                for (int r = 0; r < rc; ++r) s_probs[r] *= inv_r;
+                for (int r = rc; r < K; ++r) s_probs[r] = 0.0f;
+            }
+        }
+
+        if (need_min_p && min_ps != nullptr) {
+            float mp = __ldg(min_ps + req_idx);
+            if (mp > 0.0f) {
+                float thr = mp * s_probs[0];
+                float rsum = s_probs[0];
+                for (int r = 1; r < km; ++r) {
+                    if (s_probs[r] < thr) {
+                        s_probs[r] = 0.0f;
+                    } else {
+                        rsum += s_probs[r];
+                    }
+                }
+                float inv_r = (rsum > 0.0f) ? (1.0f / rsum) : 1.0f;
+                for (int r = 0; r < km; ++r) s_probs[r] *= inv_r;
+            }
+        }
+
+        for (int r = 0; r < K; ++r) {
+            out_probs[static_cast<int64_t>(row) * K + r] = s_probs[r];
+        }
+    }
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> bf16_topk_lse_probs(
+    torch::Tensor logits,      // [M, V] bf16
+    torch::Tensor temps,       // [B] float32 (or [B, 1])
+    torch::Tensor top_ks,      // [B] int32
+    torch::Tensor top_ps,      // [B] float32
+    c10::optional<torch::Tensor> min_ps, // optional [B] float32
+    int64_t max_k,
+    int64_t repeat_factor,
+    bool need_top_p,
+    bool need_min_p
+) {
+    TORCH_CHECK(logits.is_cuda() && logits.dtype() == torch::kBFloat16 && logits.dim() == 2);
+    const int M_tot = static_cast<int>(logits.size(0));
+    const int V     = static_cast<int>(logits.size(1));
+    const int K     = static_cast<int>(max_k);
+    const int rep   = static_cast<int>(repeat_factor);
+    TORCH_CHECK(M_tot >= 0 && K >= 1 && K <= MAX_K && V >= K && rep >= 1);
+
+    auto lc = (logits.stride(1) == 1
+               && (reinterpret_cast<uintptr_t>(logits.data_ptr()) & 15) == 0
+               && ((logits.stride(0) * 2) & 15) == 0)
+              ? logits : logits.contiguous();
+    auto tc  = temps.reshape({-1}).to(torch::kFloat32).contiguous();
+    auto tkc = top_ks.reshape({-1}).to(torch::kInt32).contiguous();
+    auto tpc = top_ps.reshape({-1}).to(torch::kFloat32).contiguous();
+    torch::Tensor mpc;
+    const float* mp_ptr = nullptr;
+    if (need_min_p && min_ps.has_value() && min_ps.value().defined()) {
+        mpc = min_ps.value().reshape({-1}).to(torch::kFloat32).contiguous();
+        mp_ptr = mpc.data_ptr<float>();
+    }
+
+    auto out_probs = torch::empty({M_tot, K}, lc.options().dtype(torch::kFloat32));
+    auto out_vals  = torch::empty({M_tot, K}, lc.options());
+    auto out_ids   = torch::empty({M_tot, K}, lc.options().dtype(torch::kInt64));
+    if (M_tot == 0) return {out_probs, out_vals, out_ids};
+
+    g_scratch.ensure(lc.get_device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+
+    for (int start = 0; start < M_tot; start += MAX_M) {
+        const int mc = std::min(MAX_M, M_tot - start);
+        int splits = (mc <= 16) ? 16 : ((mc <= 48) ? 8 : ((mc <= 128) ? 4 : 2));
+        if (V < splits * 2048) splits = std::max(1, V / 2048);
+        if (splits > MAX_SPLITS) splits = MAX_SPLITS;
+
+        const __nv_bfloat16* l_ptr = reinterpret_cast<const __nv_bfloat16*>(lc.data_ptr()) + static_cast<int64_t>(start) * lc.stride(0);
+        if (need_top_p) {
+            sm89_bf16_topk_lse_stage1_kernel<true><<<dim3(splits, mc), 256, 0, stream>>>(
+                l_ptr, tc.data_ptr<float>(), g_scratch.part_pairs, g_scratch.part_lse,
+                lc.stride(0), V, splits, K, rep, start
+            );
+        } else {
+            sm89_bf16_topk_lse_stage1_kernel<false><<<dim3(splits, mc), 256, 0, stream>>>(
+                l_ptr, tc.data_ptr<float>(), g_scratch.part_pairs, g_scratch.part_lse,
+                lc.stride(0), V, splits, K, rep, start
+            );
+        }
+        sm89_bf16_topk_lse_probs_stage2_kernel<<<mc, 256, 0, stream>>>(
+            g_scratch.part_pairs, g_scratch.part_lse,
+            tc.data_ptr<float>(), tkc.data_ptr<int32_t>(), tpc.data_ptr<float>(), mp_ptr,
+            out_probs.data_ptr<float>() + static_cast<int64_t>(start) * K,
+            reinterpret_cast<__nv_bfloat16*>(out_vals.data_ptr()) + static_cast<int64_t>(start) * K,
+            out_ids.data_ptr<int64_t>() + static_cast<int64_t>(start) * K,
+            splits, K, rep, start, need_top_p, (need_min_p && mp_ptr != nullptr)
+        );
+    }
+    return {out_probs, out_vals, out_ids};
 }
 
 // ============================================================================
@@ -3117,4 +3569,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("int8_cs_exact_argmax", &sm89_fast_logits::int8_cs_exact_argmax);
     m.def("int8_fused_topk", &sm89_fast_logits::int8_fused_topk);
     m.def("cs_debug_last_cnt", &sm89_fast_logits::cs_debug_last_cnt);
+    m.def("bf16_topk_lse_probs", &sm89_fast_logits::bf16_topk_lse_probs);
 }

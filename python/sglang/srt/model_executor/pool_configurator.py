@@ -134,6 +134,22 @@ def _dflash_draft_cell_size(kvc: KVCacheConfigurator) -> int:
     cell_size = kvc.dflash_draft_cell_size_per_token
     if cell_size is None or int(cell_size) <= 0:
         return 0
+    try:
+        from sglang.srt.speculative.dmtp_qsa_contract import (
+            dmtp_hybrid_swa_ring_layer_split,
+        )
+        draft_cfg = kvc.spec_aux_config.draft_model_config
+        split = (
+            dmtp_hybrid_swa_ring_layer_split(draft_cfg.hf_config)
+            if draft_cfg is not None
+            else None
+        )
+        if split is not None:
+            swa_ids, full_ids = split
+            total_layers = len(swa_ids) + len(full_ids)
+            cell_size = int(cell_size) * len(full_ids) // total_layers
+    except Exception:
+        pass
     return int(cell_size) * kvc.dflash_draft_loc_space_scale
 
 
@@ -466,13 +482,45 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 and int(draft_num_layers) > 0
                 and int(num_layers) > 0
             ):
+                _target_cell = self._cell_size
                 self._cell_size = scale_kv_cell_size_per_token_for_dflash(
-                    target_cell_size_per_token=self._cell_size,
+                    target_cell_size_per_token=_target_cell,
                     target_num_layers=int(num_layers),
                     draft_num_layers=int(draft_num_layers)
                     * kvc.dflash_draft_loc_space_scale,
                     draft_cell_size_per_token=_dflash_draft_cell_size(kvc) or None,
                 )
+                # DMTP QSA also allocates a private 1-layer QSA MTP KV pool sharing
+                # max_total_num_tokens; charge its exact per-token bytes so MEM_FRAC stays accurate.
+                try:
+                    import os as _os
+                    from sglang.srt.speculative.dmtp_qsa_contract import is_dmtp_draft_config
+                    if (
+                        kvc.spec_aux_config.draft_model_config is not None
+                        and is_dmtp_draft_config(kvc.spec_aux_config.draft_model_config.hf_config)
+                        and int(num_layers) > 0
+                    ):
+                        _mtp_match_fp4 = (
+                            _os.getenv("SGLANG_DMTP_MTP_MATCH_TARGET_KV", "1") == "1"
+                            and kvc.kv_cache_dtype_str == "fp4_e4m3_block16"
+                        )
+                        if _mtp_match_fp4:
+                            _mtp_kv_cell = int(_target_cell // int(num_layers))
+                        else:
+                            _draft_dt = _eagle_draft_kv_cache_dtype(kvc)
+                            _mtp_kv_cell = int(
+                                kvc.model_config.get_num_kv_heads(get_parallel().attn_tp_size, 1)
+                                * (kvc.model_config.head_dim + kvc.model_config.v_head_dim)
+                                * torch._utils._element_size(_draft_dt)
+                            )
+                        _mtp_idx_cell = (
+                            int(self._qsa_indexer_cell_size // int(num_layers))
+                            if self._qsa_indexer_cell_size > 0
+                            else 0
+                        )
+                        self._cell_size += _mtp_kv_cell + _mtp_idx_cell
+                except Exception:
+                    pass
 
     def _compute_cell_size(
         self,

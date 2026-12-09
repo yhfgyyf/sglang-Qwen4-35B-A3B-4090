@@ -39,8 +39,8 @@ class BaseSWAKVPool(KVCache):
 
     def id_spaces(self) -> Dict[str, IdSpace]:
         spaces = super().id_spaces()
-        # A request window keeps the window per request, with no full -> swa map.
-        if self.request_window is None:
+        # A request window or DMTP SWA ring keeps the window per request, with no full -> swa map.
+        if self.request_window is None and not getattr(self, "_dmtp_swa_ring_mode", False):
             spaces[IdSpaceKind.SLIDING_WINDOW] = IdSpace(
                 key=(IdSpaceKind.SLIDING_WINDOW, id(self)),
                 write=self.translate_loc_from_full_to_swa,

@@ -2,39 +2,54 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/yhfgyyf/sglang-Qwen4-35B-A3B-4090)](https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases)
+[![HuggingFace DMTP-FP8](https://img.shields.io/badge/HuggingFace-DMTP--FP8-orange.svg)](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-DMTP-FP8)
+[![ModelScope DMTP-FP8](https://img.shields.io/badge/ModelScope-DMTP--FP8-indigo.svg)](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-DMTP-FP8)
 [![HuggingFace DFlash2-FP8](https://img.shields.io/badge/HuggingFace-DFlash2--FP8-yellow.svg)](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8)
 [![ModelScope DFlash2-FP8](https://img.shields.io/badge/ModelScope-DFlash2--FP8-purple.svg)](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8)
 
 **English** | **[中文](README_zh.md)**
 
-Extreme-performance fork of [**SGLang**](https://github.com/sgl-project/sglang) (day-0 Qwen4 commit `b69214f35`) built for serving **`Qwen4-35B-A3B-NVFP4`** and **`Qwen4-35B-A3B-FP8`** (text + native BF16 multimodal vision, **100% lossless target weights & 100% Bit-Exact greedy target `lm_head`**) on a **single RTX 4090 48GB (`sm_89`)** with full 256-expert GPU residency, 18 custom zero-spill SM89 CUDA extensions + **`FI-SM89-Opt`** CuTe-DSL GDN kernels (featuring **`v2.4.0` Roofline & Micro-architecture optimizations**: **Exact Cauchy-Schwarz INT8 Screen + BF16 Exact-Verify Target `lm_head`** with Fused Top-16 Draft, **WG3-Overlapped `cp.async(Z)` GDN Prefill Fused Gated RMSNorm**, **Persistent Fused-Quant NVFP4 MoE Prefill + Zero-Spill Multi-Slab W2**, **Dual-Stream Async Shared-Expert Overlap + Skew-Safe MoE Decode**, **Zero-Sync HyperConnection v24/v7**, **Fused QSA Prefill `output_gate`** (100% bit-exact FP16 default), **1-Barrier 4-Stage Decode TC & Zero-Conflict ReplaySSM v8**, plus all `v2.3.0` fusions), **DFlash2-FP8** speculative decoding, and native **NVFP4 + QSA + Mamba Unified Radix Prefix Cache & Memory HiCache**.
+Extreme-performance fork of [**SGLang**](https://github.com/sgl-project/sglang) (day-0 Qwen4 commit `b69214f35`) built for serving **`Qwen4-35B-A3B-NVFP4`** and **`Qwen4-35B-A3B-FP8`** (text + native BF16 multimodal vision, **100% lossless target weights & 100% Bit-Exact greedy target `lm_head`**) on a **single RTX 4090 48GB (`sm_89`)** with full 256-expert GPU residency, **19 custom zero-spill SM89 CUDA extensions** + **`FI-SM89-Opt`** CuTe-DSL GDN kernels, and **dual speculative decoding support (auto-detected)**:
+
+- **New in `v2.5.0` — DMTP-FP8 (`D-MTP` = Native QSA MTP + Parallel DFlash2 Draft, Recommended)**: Combines Qwen4's native MTP first-token predictor with parallel DFlash2 continuation drafting, accelerated by **DMTP-1..7 SM89 extreme kernels** (Last-Token QSA MTP Graph, W4A8 IMMA + BF16 Rerank Draft `lm_head`, Sparse Target Verification, GQA-8 Split-KV Direct `req_to_token` Attention, Fused Draft QKVG/SwiGLU, and **Hybrid SWA Ring + 1-Layer Full KV** eliminating `~6 GB` of DMTP VRAM waste for **`1.46M` NVFP4 / `345K` FP8 GPU KV**). Delivers **+0.55 to +0.70 higher average acceptance length** on real-world daily/coding/long-context tasks (**2.27–2.77× faster daily decode on NVFP4**, **+82% on FP8 B=8**) while beating `v2.4.0` high-hit peak throughput (**`11,100 tok/s` NVFP4 `B=32`**, **`4,535 tok/s` FP8 `B=10`**).
+- **Full Backward Compatibility — DFlash2-FP8 (`v2.4.0` / `v2.5.0`)**: Legacy `Qwen4-35B-A3B-Dflash2-FP8` remains 100% supported (and even faster on `v2.5.0`: up to **`836.7 tok/s` B=1**, **`5,084.6 tok/s` B=10**, **`11,088.7 tok/s` B=32** peak with **`~2.14M` Pure-VRAM KV** on NVFP4 and zero MTP weight requirement).
 
 ---
 
-## Measured Performance (Single RTX 4090 48GB, `v2.4.0`)
+## Measured Performance (Single RTX 4090 48GB, `v2.5.0`)
 
-> Target model weights stay **100% checkpoint-native** and Target greedy `lm_head` (`temperature=0`) uses **Exact Cauchy-Schwarz INT8 Screening + Exact BF16 Top-K Verification** (**100.000% Bit-Exact** with native BF16, automatic exact BF16 fallback for non-greedy / `return_logprob` / grammar; shares a single `489 MB` Per-Channel INT8 + Cauchy-Schwarz cache with DFlash2 Draft Fused Top-16, zero extra VRAM over `v2.3.0`).
+> Target model weights remain **100% checkpoint-native** and Target greedy `lm_head` (`temperature=0`) uses **Exact Cauchy-Schwarz INT8 Screening + Exact BF16 Top-K Verification** (**100.000% Bit-Exact** with native BF16; automatic exact BF16 fallback for non-greedy / `return_logprob` / grammar). Both DMTP and DFlash2 modes pass **Multimodal Vision**, **Non-greedy `logprobs`**, and **3/3 Needle-in-a-Haystack (`43K / 86K / 172K`)**.
 
-| Workload | Baseline SGLang (FP8) | **This Repo — FP8 (`v2.4.0`)** | **This Repo — NVFP4 (`v2.4.0`)** | Speedup vs Baseline |
-|---|---:|---:|---:|---:|
-| **Target + Draft VRAM** | `37.8 GB` (paged) | `37.38 + 0.90 GB` (full GPU, incl. `0.49 GB` shared INT8 CS head) | **`24.31 + 0.90 GB`** (`-13.07 GB`, full GPU) | **Zero swap** |
-| **GPU VRAM KV / Concurrency** | `1.05M` (expert swap) | `554,624` GPU (`2.22M` HiCache 3×) / `B=10` | **`~2.14M` Pure-VRAM** (`0.91`) / `1.64M` GPU + `4.10M` HiCache (`0.85`) / **`B=32`** | **Up to 3.8× KV / 3.2× conc** |
-| **Cold Prefill (35K–91.1K)** | `1,950 tok/s` | **`25,486 – 27,319 tok/s`** (`27,226` @ 37K, **`27,319`** @ 54.7K, **`26,810`** @ 91.1K, `25,486` B=4×8.9K, `25,794` B=10×9.1K) | **`25,879 – 27,701 tok/s`** (**`27,701`** @ 37K, **`27,554`** @ 54.7K, **`27,097`** @ 91.1K, `25,918` B=4×8.9K, `26,199` B=10×9.1K) | **13.3–14.2×** |
-| **Prefix Cache TTFT** (54.7K / 434K) | `~24.8 s` (48.5K cold) | **`73.8 ms`** B=1 / **`159.0 ms`** B=10 (54.7K); **`212.9 ms`** (434K) | **`71.9 ms`** B=1 / **`145.7 ms`** B=10 (54.7K) | **35–116× vs cold** |
-| **Single-Conc Decode (`B=1`, Standard)** | `33.5 tok/s` | Math **`502.6`**, EN **`347.2`**, CN+Code **`257.7`** (**`11.55–11.81 ms/step`**) | Math **`584.3–641.9`**, EN **`391.5`**, CN+Code **`361.8`** (**`9.67–9.78 ms/step`**) | **10.8–19.2×** |
-| **Single-Conc Decode (`B=1`, High-Spec 93–96%)** | `33.5 tok/s` | Med **`642.2`** / Peak **`651.4 tok/s`** (`645.3` client peak, **`11.95 ms/step`** min) | Med **`780.9`** / Peak **`792.6 tok/s`** (`787.7` client peak, **`10.03 ms/step`** min, `7.73/8` acc) | **19.4–23.7×** |
-| **10-Conc Decode (`B=10`, Unshared Coding)** | `~123 tok/s` | Coding **`951.3`** wall (`1,092.9` peak / `107.9/req`) | Coding **`1,389.6`** wall (**`1,563.5`** peak / **`157.2/req`**, `18.79 ms/step` min) | **7.7–11.3×** |
-| **10-Conc Decode (`B=10`, High-Spec 96–97%)** | `~123 tok/s` | Pure Dec **`3,378`** / Peak **`3,933.7 tok/s`** (**`19.73 ms/step`** min, Wall **`2,985`**) | Pure Dec **`3,944`** / Peak **`4,751.3 tok/s`** (**`16.48 ms/step`** min, Wall **`3,431`**) | **Up to 38.6×** |
-| **High-Conc Decode (`B=24 / B=32`, Unshared Coding)** | OOM / swap | VRAM cap `B=10` | `B=24`: Coding **`2,411.1`** (`116.8/req`, peak **`3,229`**); `B=32`: Coding **`2,729.8`** (`100.1/req`, peak **`3,234.5`**) | **Up to 26.3×** |
-| **High-Conc Decode (`B=24 / B=32`, High-Spec)** | OOM / swap | VRAM cap `B=10` | `B=24`: Peak **`8,001.8 tok/s`** (**`22.77 ms/step`** min); `B=32`: Peak **`9,640.3 tok/s`** (**`25.82 ms/step`** min, med `26.03 ms`) | **Up to 78.4×** |
+### 1. Real-World Daily Conversation & Ultra-Long Multi-Turn (11 Production Prompts, Short → `245K`)
+
+| Workload (Real Daily Prompts, `max_tokens=256`) | **FP8 — DFlash2 (`v2.4.0`)** | **FP8 — DMTP (`v2.5.0`)** | **NVFP4 — DFlash2 (`v2.4.0`)** | **NVFP4 — DMTP (`v2.5.0`)** | DMTP Gain |
+|---|---:|---:|---:|---:|---:|
+| **Daily `B=1` Greedy (`temp=0.0`, 11 prompts)** | `al=2.87` / `235.8 tok/s` | **`al=3.35`** / **`257.3 tok/s`** | `al=2.80` / `128.8 tok/s` | **`al=3.38`** / **`311.6 tok/s`** | **+0.59 al / 2.42× NVFP4** |
+| **Daily `B=1` Sampling (`temp=1.0`, 11 prompts)** | `al=2.74` / `212.3 tok/s` | **`al=3.43`** (`3.56` 8-p) / **`245.0 tok/s`** | `al=2.70` / `104.3 tok/s` | **`al=3.24`** / **`288.7 tok/s`** | **+0.55–0.69 al / 2.77× NVFP4** |
+| **Ultra-Long Multi-Turn (`232K–245K`, `temp=0`)** | `~255 tok/s` | **`250.8 – 274.6 tok/s`** (`240K` hit **`87.7 ms`**) | `95.0 tok/s` | **`315.3 – 373.3 tok/s`** (`al=3.85–4.12`) | **3.3–3.9× NVFP4** |
+| **Concurrent Daily Mix (`B=8`, `temp=1.0`)** | `301.3` wall (`al=2.50`, pk `645`) | **`549.1`** wall (`al=2.82`, pk **`752.4`**) | `346.8` wall (`al=2.55`, pk `948`) | **`785.5`** wall (`al=3.16`, pk **`1,072.5`**) | **+82% FP8 / 2.27× NVFP4** |
+
+### 2. Full `v2.4.0` Benchmark Matrix: Capacity, Prefill, Standard & High-Hit Decode
+
+| Workload | Baseline SGLang (FP8) | **FP8 — DFlash2 (`v2.4.0`)** | **FP8 — DMTP (`v2.5.0`)** | **NVFP4 — DFlash2 (`v2.5.0`)** | **NVFP4 — DMTP (`v2.5.0`)** |
+|---|---:|---:|---:|---:|---:|
+| **Target + Draft (+ MTP) VRAM** | `37.8 GB` (swap) | `37.38 + 0.90 GB` | `37.67 + 0.54 + 0.76 GB` | `24.60 + 0.92 GB` | **`24.60 + 0.54 + 1.52 GB`** |
+| **GPU VRAM KV / HiCache / Max Conc** | `1.05M` (swap) | `554K` GPU (`2.22M` 3×) / `B=10` | **`345,216` GPU** (`1.38M` 3×, `3.20×` pre-fix) / `B=10` | **`~2.14M`** (`0.91`) / `1.60M` (`0.85`) / **`B=32`** | **`1,464,640` GPU** (`0.89`, `2.82×` pre-fix; `3.66M` 1.5×) / **`B=32`** |
+| **Cold Prefill (`37K–117.7K` fresh)** | `1,950 tok/s` | `25,486 – 27,319 tok/s` | **`24,766 – 25,562 tok/s`** (`23.6K` B=4×6K) | `25,879 – 27,701 tok/s` | **`25,467 – 26,290 tok/s`** (`24.2K` B=4×6K) |
+| **Prefix Cache TTFT (`54.7K–68.4K`)** | `~24.8 s` (cold) | `73.8 ms` B=1 / `159.0 ms` B=10 | **`100.4 ms`** B=1 / **`162.9 ms`** B=10 | `71.9 ms` B=1 / `145.7 ms` B=10 | **`87.8 ms`** B=1 / **`145.4 ms`** B=10 |
+| **Standard `B=1` (Math / CN+Code)** | `33.5 tok/s` | `502.6` / `257.7 tok/s` | `421.3` / **`293.6 tok/s`** (`+13.9%` CN+Code) | `584–642` / `361.8 tok/s` | `475.6` / **`415.0 tok/s`** (`+14.7%` CN+Code) |
+| **High-Hit `B=1` (`al≈7.90–7.98`)** | `33.5 tok/s` | `651.4` peak | `629.3` wall / **`674.2` peak** (`+3.5%`) | `762.0` wall / **`836.7` peak** | `731.9` wall (`10.86 ms/step`) |
+| **Unshared Coding `B=10`** | `~123 tok/s` | `951.3` wall (`107.9/req`) | **`952.7`** wall (**`109.4/req`**) | `1,389.6` wall (`157.2/req`) | `1,207.4` wall (`142.5/req`) |
+| **High-Hit `B=10` (`al≈7.97–7.98`)** | `~123 tok/s` | `3,933.7` peak | **`4,050.7`** wall / **`4,535.2` peak** (`+15.3%`) | `4,441.1` wall / **`5,084.6` peak** | **`4,373.3`** wall (`18.24 ms/step`) |
+| **Unshared Coding `B=24 / B=32`** | OOM / swap | VRAM cap `B=10` | VRAM cap `B=10` | `2,411` / `2,730` wall | `2,253` / `2,544` wall |
+| **High-Hit `B=24 / B=32` (`al≈7.98`)** | OOM / swap | VRAM cap `B=10` | VRAM cap `B=10` | `B=32`: `9,615` wall / **`11,089` peak** | **`B=24`: `8,555` wall (`22.4 ms`) / `B=32`: `9,800` wall / `11,100` peak** |
+| **Vision + Non-Greedy Logprob + NIH** | — | PASS | **PASS (NIH 3/3)** | **PASS** | **PASS (NIH 3/3)** |
 
 ---
 
 ## 1. Unlock RTX 4090 Tensor Core / FP8 Throughput (Required)
 
 Stock consumer RTX 4090 GPUs cap Tensor Core throughput at half rate. Unlock full-rate `sm_89` compute (~`654 TFLOPS` FP8 / `330 TFLOPS` BF16) with [**JustAResearcher/gpu-unlock-ada**](https://github.com/JustAResearcher/gpu-unlock-ada).
-
-One-click install & GRUB setup (Linux, cold reboot required afterward):
 
 ```bash
 bash scripts/unlock_4090_fp8.sh
@@ -46,12 +61,15 @@ sglang-qwen4-check-env
 
 ## 2. Weights (ModelScope & HuggingFace)
 
+> **Note for DMTP**: Ensure your `Qwen4-35B-A3B-NVFP4` or `Qwen4-35B-A3B-FP8` target checkpoint includes the updated native MTP weights (`mtp.*` tensors). Legacy `DFlash2-FP8` works with or without target MTP weights.
+
 | Model | ModelScope | HuggingFace | Notes |
 |---|---|---|---|
-| **Qwen4-35B-A3B-NVFP4** (Target, Recommended) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-NVFP4) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | `23.84 GB` VRAM, `B=32`, `2.29M` Pure-VRAM KV, fastest |
-| **Qwen4-35B-A3B-FP8** (Target) | [Qwen/Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | `36.92 GB` VRAM, `B=10`, `665K` GPU / `2.66M` HiCache |
-| **Qwen4-35B-A3B-Dflash2-FP8** (Draft, Recommended) | [yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | [yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | `534 MB`, shared by both NVFP4 & FP8 |
-| **Qwen4-35B-A3B-Dflash2** (Original BF16 Draft) | [RadixArk/Qwen4-35B-A3B-Dflash2](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | `790 MB` BF16 draft |
+| **Qwen4-35B-A3B-NVFP4** (Target, Recommended) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-NVFP4) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | `24.6 GB` VRAM, `B=32`, up to `1.46M` (DMTP) / `2.14M` (DFlash2) GPU KV |
+| **Qwen4-35B-A3B-FP8** (Target) | [Qwen/Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | `37.7 GB` VRAM, `B=10`, `345K–554K` GPU / `1.38M–2.22M` HiCache |
+| **Qwen4-35B-A3B-DMTP-FP8** (Draft, **Recommended**) | [yhfgyyf/Qwen4-35B-A3B-DMTP-FP8](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-DMTP-FP8) | [yhfgyyf/Qwen4-35B-A3B-DMTP-FP8](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-DMTP-FP8) | `520 MB`, Per-Channel MSE FP8, best daily hit rate (**2.3–2.8×** daily decode) |
+| **Qwen4-35B-A3B-dmtp** (Original BF16 DMTP) | [piggyshen/Qwen4_35B_A3B_dmtp](https://modelscope.cn/models/piggyshen/Qwen4_35B_A3B_dmtp) | [Piggy12/Qwen4-35B-A3B-dmtp](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp) | `685 MB` BF16 DMTP draft |
+| **Qwen4-35B-A3B-Dflash2-FP8** (Legacy Draft) | [yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | [yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | `534 MB`, max pure-VRAM KV (`~2.14M` NVFP4), no target MTP needed |
 
 Download via ModelScope:
 
@@ -59,6 +77,11 @@ Download via ModelScope:
 pip install -U modelscope
 # Recommended NVFP4 target (or swap with Qwen/Qwen4-35B-A3B-FP8 for FP8)
 modelscope download --model RadixArk/Qwen4-35B-A3B-NVFP4 --local_dir ./models/Qwen4-35B-A3B-NVFP4
+
+# Recommended DMTP-FP8 draft (best real-world daily/coding/long-context speed)
+modelscope download --model yhfgyyf/Qwen4-35B-A3B-DMTP-FP8 --local_dir ./models/Qwen4-35B-A3B-DMTP-FP8
+
+# Optional: legacy DFlash2-FP8 draft (max pure-VRAM KV)
 modelscope download --model yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8 --local_dir ./models/Qwen4-35B-A3B-Dflash2-FP8
 ```
 
@@ -76,12 +99,11 @@ conda create -n qwen4 python=3.12 -y && conda activate qwen4
 # 1. Install PyTorch + Triton + sglang-kernel + transformers (matching your CUDA toolkit)
 pip install torch triton sglang-kernel transformers
 
-# 2. Install latest FlashInfer (0.7.6.post1, pulls nvidia-cutlass-dsl>=4.8.0 & apache-tvm-ffi for FI-SM89-Opt)
-#    Install either from our Release mirror or directly from PyPI (`pip install -U flashinfer-python==0.7.6.post1`):
-pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.4.0/flashinfer_python-0.7.6.post1-py3-none-any.whl
+# 2. Install FlashInfer 0.7.6.post1 (pulls nvidia-cutlass-dsl>=4.8.0 & apache-tvm-ffi for FI-SM89-Opt)
+pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.5.0/flashinfer_python-0.7.6.post1-py3-none-any.whl
 
-# 3. Install prebuilt sglang-qwen4-4090 v2.4.0 wheel (Python 3.12 + CUDA 13.0; bundles all 18 SM89 .so kernels + sm89_fi_gdn + auto-JIT fallback)
-pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.4.0/sglang_qwen4_4090_cu130-2.4.0-cp312-cp312-linux_x86_64.whl
+# 3. Install prebuilt sglang-qwen4-4090 v2.5.0 wheel (Python 3.12 + CUDA 13.0; bundles all 19 SM89 .so kernels + auto-JIT fallback)
+pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.5.0/sglang_qwen4_4090_cu130-2.5.0-cp312-cp312-linux_x86_64.whl
 ```
 
 ### Option B: Install from Source
@@ -94,7 +116,7 @@ pip install --no-build-isolation -e .
 sglang-qwen4-build-ext --into-pkg-lib
 ```
 
-Verify GPU unlock, `FI-SM89-Opt` (CuTe-DSL + FlashInfer), and all 18 SM89 CUDA extensions:
+Verify GPU unlock, `FI-SM89-Opt`, and all **19 SM89 CUDA extensions**:
 
 ```bash
 sglang-qwen4-check-env
@@ -102,66 +124,60 @@ sglang-qwen4-check-env
 
 ---
 
-## 4. Launch Server
+## 4. Launch Server (DMTP & DFlash2 Auto-Detected)
 
-Both `sglang-qwen4-4090` and `scripts/launch_server.sh` **auto-detect NVFP4 vs FP8** from `hf_quant_config.json` / model path and automatically enable all SM89 CUDA extensions, `FI-SM89-Opt`, and optimal concurrency/VRAM settings (override anytime with `--quant-mode nvfp4|fp8`).
+Both `sglang-qwen4-4090` and `scripts/launch_server.sh` **automatically detect**:
+1. **Target precision (`NVFP4` vs `FP8`)** from `hf_quant_config.json` / model path (`--quant-mode nvfp4|fp8`), and
+2. **Speculative decoding mode (`DMTP` vs `DFlash2`)** from the draft checkpoint's `config.json` (`--spec-mode dmtp|dflash2`), automatically enabling all DMTP-1..7 SM89 kernels, Hybrid SWA Ring KV, FP8 draft KV, `SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1`, and optimal VRAM budgets.
 
-### Mode Comparison: NVFP4 Pure-VRAM vs. FP8 HiCache vs. FP8 Lazy-Host UVA
-
-| Dimension | **NVFP4: Pure-VRAM High-Conc (Recommended)** | **FP8: Memory HiCache (Default for FP8)** | **FP8: Lazy-Pinned Host UVA** |
-|---|---|---|---|
-| **Max Concurrency / Mamba Slots** | **`B=32`** / **`128`** GPU Mamba slots | `B=10` / `48` GPU + `145` RAM Mamba slots | `B=10` / `48` GPU (or `10` w/o Radix) |
-| **Pure-VRAM GPU KV Capacity** | **`~2.14M` tokens** (`0.91`, or `1.65M` GPU + `4.13M` HiCache @ `0.85`) | `563,968` tokens (`3.02 GB` VRAM; `644K` w/ `LM_HEAD=0`) | `~550K–780K` GPU hot + `1.05M` UVA |
-| **Total KV / Prefix Capacity** | **`~2.14M` Pure-VRAM** (add `--hicache-ratio 1.5` for `4.1M+`) | **`2.26M`** (`564K` GPU L1 + `1.69M` RAM L2) | **`~1.6M–1.8M`** (`1M` single-req / `10×105K` unshared) |
-| **Prefill / Decode Speed** | **`25.9–27.7K`** prefill, **`9.67 ms`** B=1 (**`793`** high-spec), **`16.5–18.8 ms`** B=10 (`1,390` code / **`4,751`** high-spec), B=32 **`25.82 ms`** / **`9,640`** high-spec peak | **`25.5–27.3K`** prefill, **`11.55 ms`** B=1 (**`651`** high-spec), **`19.7 ms`** B=10 (**`3,934`** high-spec) | Hot at FP8 VRAM speed, cold UVA over PCIe; `0 B` boot RAM |
-
-### Mode 1: `Qwen4-35B-A3B-NVFP4` — Pure-VRAM High-Concurrency (`B=32`, `2.29M` GPU KV)
+### Mode A: DMTP-FP8 (Recommended — Best Real-World Daily & Long-Context Speed)
 
 ```bash
-# CLI (auto-detects NVFP4: B=32, 128 Mamba slots, 2.29M Pure-VRAM KV, SM89 kernels + FI-SM89-Opt)
+# NVFP4 + DMTP-FP8 (B=32, 1.46M GPU KV @ 0.89; add --hicache-ratio 1.5 for 3.66M L1+L2)
+sglang-qwen4-4090 \
+  --model-path ./models/Qwen4-35B-A3B-NVFP4 \
+  --draft-model-path ./models/Qwen4-35B-A3B-DMTP-FP8 \
+  --host 0.0.0.0 --port 30000
+
+# FP8 + DMTP-FP8 (B=10, 345K GPU KV + 1.04M HiCache = 1.38M L1+L2 @ 0.93)
+sglang-qwen4-4090 \
+  --model-path ./models/Qwen4-35B-A3B-FP8 \
+  --draft-model-path ./models/Qwen4-35B-A3B-DMTP-FP8 \
+  --host 0.0.0.0 --port 30000
+
+# Or via script (just swap MODEL_PATH / DRAFT_MODEL_PATH):
+MODEL_PATH=./models/Qwen4-35B-A3B-NVFP4 \
+DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-DMTP-FP8 \
+PORT=30000 bash scripts/launch_server.sh
+```
+
+### Mode B: Legacy DFlash2-FP8 (Max Pure-VRAM KV Capacity, Zero MTP Requirement)
+
+```bash
+# NVFP4 + DFlash2-FP8 (B=32, ~2.14M Pure-VRAM KV @ 0.91)
 sglang-qwen4-4090 \
   --model-path ./models/Qwen4-35B-A3B-NVFP4 \
   --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
   --host 0.0.0.0 --port 30000
 
-# Or via script
-MODEL_PATH=./models/Qwen4-35B-A3B-NVFP4 \
-DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-Dflash2-FP8 \
-PORT=30000 bash scripts/launch_server.sh
-```
-
-### Mode 2: `Qwen4-35B-A3B-FP8` — Native NVFP4 Radix Prefix Cache + Memory HiCache (`B=10`, `2.66M` L1+L2)
-
-```bash
-# CLI (auto-detects FP8: B=10, 48 GPU Mamba slots, 665K GPU / 2.66M HiCache, SM89 kernels + FI-SM89-Opt)
+# FP8 + DFlash2-FP8 (B=10, 554K GPU KV + 1.66M HiCache = 2.22M L1+L2 @ 0.93)
 sglang-qwen4-4090 \
   --model-path ./models/Qwen4-35B-A3B-FP8 \
   --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
   --host 0.0.0.0 --port 30000
-
-# Or via script
-MODEL_PATH=./models/Qwen4-35B-A3B-FP8 \
-DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-Dflash2-FP8 \
-PORT=30000 bash scripts/launch_server.sh
 ```
 
-### Mode 3: `Qwen4-35B-A3B-FP8` — Lazy-Pinned Host UVA Dual-Tier KV (`1M` Single-Request / `10×105K` Unshared)
+### Mode C: FP8 Lazy-Pinned Host UVA Dual-Tier KV (`1M` Single-Request / `10×105K` Unshared)
 
 ```bash
-# CLI — with GPU Radix Prefix Cache (~610K GPU hot + 1.05M UVA = ~1.66M active KV)
 SGLANG_QSA_LAZY_HOST_KV=1 sglang-qwen4-4090 \
   --model-path ./models/Qwen4-35B-A3B-FP8 \
-  --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
+  --draft-model-path ./models/Qwen4-35B-A3B-DMTP-FP8 \
   --hicache-ratio 0 --max-mamba-cache-size 48 \
   --host 0.0.0.0 --port 30000
-
-# CLI — max GPU hot KV without Radix Cache (~816K GPU hot + 1.05M UVA = ~1.86M active KV)
-SGLANG_QSA_LAZY_HOST_KV=1 sglang-qwen4-4090 \
-  --model-path ./models/Qwen4-35B-A3B-FP8 \
-  --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
-  --hicache-ratio 0 --disable-radix-cache --max-mamba-cache-size 10 \
-  --host 0.0.0.0 --port 30000
 ```
+
+> **Tip (FP8 Max-KV Mode)**: Under FP8 DMTP, setting `SGLANG_QWEN4_SM89_CS_LM_HEAD=0` frees the `489 MB` Cauchy-Schwarz INT8 Target `lm_head` cache (while keeping the `256 MB` W4 Draft `lm_head` active), adding `~+55K` extra GPU KV tokens (`+220K` with 3× HiCache).
 
 ---
 
@@ -180,4 +196,4 @@ python3 tests/bench_server.py --base-url http://127.0.0.1:30000
 
 ## License
 
-Apache License 2.0 (see [LICENSE](LICENSE)). Forked from [sgl-project/sglang](https://github.com/sgl-project/sglang) (Apache-2.0).
+Apache License 2.0 (see [LICENSE](LICENSE)). Forked from [sgl-project/sglang](https://github.com/sgl-project/sglang) (Apache-2.0). DMTP algorithm credits: [D-MTP (arXiv:2611.37561)](https://sylvan820.github.io/D-MTP/).

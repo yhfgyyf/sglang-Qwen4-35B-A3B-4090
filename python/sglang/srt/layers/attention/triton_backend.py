@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -827,12 +828,15 @@ class TritonAttnBackend(AttentionBackend):
             dtype=torch.int32,
             device=self.device,
         )
+        _skip_full_rail = (
+            self.verify_reads_window_kv_only or self._uses_dmtp_direct_verify_kv()
+        )
         kv_indptr = self._fill_kv_indptr_and_indices(
             plan,
             bs,
             seq_lens,
             req_pool_indices,
-            None if self.verify_reads_window_kv_only else self.cuda_graph_kv_indices,
+            None if _skip_full_rail else self.cuda_graph_kv_indices,
         )
         self._window_rails(
             plan, bs, seq_lens[:bs], req_pool_indices, with_offsets=True, graph=True
@@ -1049,8 +1053,27 @@ class TritonAttnBackend(AttentionBackend):
             )
         return rails
 
-    def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
-        """Read a DFLASH draft's window keys from its per-request KV ring."""
+    def _uses_dmtp_direct_verify_kv(self) -> bool:
+        return (
+            self.is_draft_runner
+            and self.dcp_size == 1
+            and not self.use_mla
+            and self.dllm_attention is None
+            and (
+                self._draft_kv_ring is None
+                or getattr(self, "_draft_kv_ring_hybrid", False)
+            )
+            and self.v_head_dim == 256
+            and self.num_kv_head > 0
+            and self.num_head == self.num_kv_head * 8
+            and os.environ.get("SGLANG_DMTP_GQA_SPLITKV", "1") != "0"
+            and os.environ.get("SGLANG_DMTP_DIRECT_VERIFY_KV", "1") != "0"
+        )
+
+    def set_draft_kv_ring(
+        self, ring: DFlashDraftKVRing, *, hybrid_full: bool = False
+    ) -> None:
+        """Read a DFLASH/DMTP draft's window keys from its per-request KV ring."""
         if self.mla_dcp_window_verify is not None:
             self.mla_dcp_window_verify.draft_kv_ring = ring
             return
@@ -1059,7 +1082,9 @@ class TritonAttnBackend(AttentionBackend):
                 f"Triton MHA DFLASH draft KV ring requires dcp_size=1, got {ring.dcp_size}."
             )
         self._draft_kv_ring = ring
-        self.verify_reads_window_kv_only = True
+        self._draft_kv_ring_hybrid = bool(hybrid_full)
+        if not hybrid_full:
+            self.verify_reads_window_kv_only = True
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init auxiliary variables for triton attention backend."""
@@ -1352,11 +1377,13 @@ class TritonAttnBackend(AttentionBackend):
 
         if kv_indices_buf is None:
             # The DCP window verify packs no rail (2.25 GiB a rank for K3.1's draft).
+            # DMTP GQA-8 draft verify reads req_to_token directly (saves 2.00 GiB at B=32!).
             rail_tokens = (
                 0
                 if (
                     self.mla_dcp_window_verify is not None
                     or self._draft_kv_ring is not None
+                    or self._uses_dmtp_direct_verify_kv()
                 )
                 else max_num_tokens
             )
@@ -2079,6 +2106,45 @@ class TritonAttnBackend(AttentionBackend):
             )
         ):
             return o
+
+        if (
+            score_mod is None
+            and forward_batch.forward_mode.is_target_verify()
+            and not causal
+            and self.dllm_attention is None
+            and os.environ.get("SGLANG_DMTP_GQA_SPLITKV", "1") != "0"
+        ):
+            from sglang.kernels.ops.attention.dmtp_gqa_splitkv import (
+                dmtp_gqa_splitkv_fwd,
+            )
+
+            if dmtp_gqa_splitkv_fwd(
+                q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
+                k.contiguous(),
+                v.contiguous(),
+                o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
+                self.kv_layers.read(layer.layer_id).key(),
+                self.kv_layers.read(layer.layer_id).value(),
+                self.forward_metadata.qo_indptr,
+                kv_indptr,
+                kv_indices,
+                self.forward_metadata.custom_mask,
+                causal,
+                self.forward_metadata.mask_indptr,
+                self.forward_metadata.max_extend_len,
+                k_descale,
+                v_descale,
+                layer.scaling,
+                logit_cap=logits_soft_cap,
+                sliding_window_size=sliding_window_size,
+                sinks=sinks,
+                window_kv_offsets=window_kv_offsets,
+                xai_temperature_len=layer.xai_temperature_len,
+                page_size=self.page_size,
+                req_to_token=self.req_to_token,
+                req_pool_indices=forward_batch.req_pool_indices,
+            ):
+                return o
 
         self._forward_extend_kernel(
             layer,
@@ -3098,10 +3164,9 @@ def _update_draft_ring_window_buffer(
     over a DFlashDraftKVRing without touching the target req_to_token table."""
     seq_lens_bs = seq_lens[:bs]
     req_idx_bs = req_pool_indices[:bs]
-    if ring.paged:
-        avail_lens = ring.relative_seq_lens(req_idx_bs, seq_lens_bs)
-    else:
-        avail_lens = seq_lens_bs
+    # Always clamp to positions actually populated in this request's ring
+    # (>= min_pos); on Radix Cache prefix hits, earlier positions are not in the ring.
+    avail_lens = ring.relative_seq_lens(req_idx_bs, seq_lens_bs)
     window_kv_lens = torch.clamp(avail_lens, min=0, max=int(sliding_window_size)).to(
         torch.int32
     )

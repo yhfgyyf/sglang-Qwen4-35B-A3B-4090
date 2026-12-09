@@ -998,35 +998,47 @@ class MambaComponent(TreeComponent):
                 storage, sub_pool = self._state()
                 cache_len -= storage.settle_replay(sub_pool, req.kv.mamba_pool_idx)
 
+        bigram_extra = int(getattr(self.tree_core, "is_eagle", False))
         if is_finished:
             if cache_len is None:
                 cache_len = 0
             if self.cache.enable_mamba_extra_buffer:
-                checkpoint = self._select_finished_checkpoint(req, token_ids_len)
+                checkpoint = self._select_finished_checkpoint(
+                    req, token_ids_len - bigram_extra
+                )
                 if checkpoint is None:
                     return 0
                 cache_len, keep_idx = checkpoint
+                if cache_len <= 0:
+                    return 0
                 if not self._mamba_host_only_checkpoint():
                     insert_params.mamba_keep_idx = keep_idx
                 active_value = (
                     req.kv.mamba_ping_pong_track_buffer[keep_idx].unsqueeze(-1).clone()
                 )
             else:
+                if bigram_extra and cache_len >= token_ids_len:
+                    return 0
                 active_value = req.kv.mamba_pool_idx.unsqueeze(-1).clone()
+            out_len = cache_len + bigram_extra if cache_len > 0 else 0
             if self._mamba_host_only_checkpoint():
                 self._stash_host_checkpoint_source(insert_params, active_value)
-                return cache_len
+                return out_len
             if self.quantizes_checkpoints:
                 insert_params.mamba_value = self._commit_int8_checkpoint(active_value)
             else:
                 insert_params.mamba_value = active_value
-            return cache_len
+            return out_len
         else:
-            if cache_len is None:
+            if cache_len is None or cache_len <= 0:
+                return 0
+            if cache_len + bigram_extra > token_ids_len:
+                insert_params.mamba_checkpoint_deferred = True
                 return 0
             if self._defers_checkpoint(req, token_ids_len, cache_len):
                 insert_params.mamba_checkpoint_deferred = True
                 return 0
+            out_len = cache_len + bigram_extra
             if self._mamba_host_only_checkpoint():
                 if self.cache.enable_mamba_extra_buffer:
                     keep_idx = (
@@ -1038,7 +1050,7 @@ class MambaComponent(TreeComponent):
                 if int(src_slot.reshape(-1)[0].item()) < 0:
                     return 0
                 self._stash_host_checkpoint_source(insert_params, src_slot)
-                return cache_len
+                return out_len
             # Donate the mamba index to the radix cache instead of copying.
             if self.quantizes_checkpoints:
                 if self.cache.enable_mamba_extra_buffer:
@@ -1070,7 +1082,7 @@ class MambaComponent(TreeComponent):
                     sub_pool, req.kv.mamba_pool_idx.unsqueeze(0), mamba_value_donated
                 )
             insert_params.mamba_value = mamba_value_donated
-            return cache_len
+            return out_len
 
     def cleanup_after_caching_req(
         self,

@@ -469,7 +469,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             is_breakable_eagle_draft and model_runner.spec_algorithm.is_eagle3()
         )
         if is_breakable_eagle_draft:
-            self.capture_hidden_mode = CaptureHiddenMode.LAST
+            self.capture_hidden_mode = (
+                CaptureHiddenMode.FULL
+                if getattr(model_runner.model, "_dmtp_qsa_normalized_output", False)
+                else CaptureHiddenMode.LAST
+            )
         elif (is_eagle and not model_runner.is_draft_worker) or (
             model_runner.spec_algorithm.is_dflash_family()
         ):
@@ -2364,12 +2368,25 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     def _pack_qwen_bcg_hc_output(self, output):
         if self._qwen_bcg_hc_sidechannel:
             # Replay cannot repeat the model's Python assignment of HC state.
+            if getattr(self.layer_model, "_dmtp_capture_hc", False):
+                return (
+                    output,
+                    self.layer_model.last_hc_hidden_states,
+                    self.layer_model.last_dmtp_hc,
+                )
             return output, self.layer_model.last_hc_hidden_states
         return output
 
     def _restore_qwen_bcg_hc_output(self, output):
         if self._qwen_bcg_hc_sidechannel:
-            output, self.layer_model.last_hc_hidden_states = output
+            if getattr(self.layer_model, "_dmtp_capture_hc", False):
+                (
+                    output,
+                    self.layer_model.last_hc_hidden_states,
+                    self.layer_model.last_dmtp_hc,
+                ) = output
+            else:
+                output, self.layer_model.last_hc_hidden_states = output
         return output
 
     def _execute_body_capture(
@@ -2497,6 +2514,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             hidden_states=(
                 output.hidden_states[: self.raw_num_tokens]
                 if output.hidden_states is not None
+                else None
+            ),
+            dmtp_target_hc=(
+                output.dmtp_target_hc[: self.raw_num_tokens]
+                if output.dmtp_target_hc is not None
                 else None
             ),
             last_hidden_states=(

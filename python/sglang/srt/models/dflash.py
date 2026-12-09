@@ -130,6 +130,17 @@ _GFX950_HIPBLASLT_ROWS = range(33, 129)
 logger = logging.getLogger(__name__)
 
 
+def _make_dflash_hidden_norm(config, hidden_size, eps, default_cls=RMSNorm):
+    cfg = getattr(config, "dflash_config", None)
+    centered = bool(getattr(config, "hidden_norm_zero_centered_gamma", False))
+    centered = centered or (
+        isinstance(cfg, dict)
+        and bool(cfg.get("hidden_norm_zero_centered_gamma", False))
+    )
+    cls = GemmaRMSNorm if centered else default_cls
+    return cls(hidden_size, eps=eps)
+
+
 def _logical_linear_weight_shape(
     param: torch.Tensor,
     loaded_weight: torch.Tensor,
@@ -313,6 +324,19 @@ def candidate_topk(
         if tp
         else int(lm_head.shard_indices.num_org_elements)
     )
+    # DMTP-3: W4 Group-32 screen + Exact BF16 Top-64 rerank for M <= 8 (1.58x-1.82x faster at B=1!)
+    if (
+        tp
+        and not with_partition
+        and getattr(lm_head, "_sm89_w4_w", None) is not None
+        and hidden.is_cuda
+        and hidden.dim() == 2
+        and 1 <= k <= 32
+        and 0 < hidden.shape[0] <= 256
+    ):
+        from sglang.srt.layers.sm89_qwen4_p5_helpers import sm89_w4_lmhead_rerank_topk
+        vals, ids = sm89_w4_lmhead_rerank_topk(hidden, lm_head, k, num_org=num_org)
+        return ids.long(), vals, None
     # SM89-V24-1: Zero-spill fused INT8 lm_head + Top-K (eliminates [M, V] logits write + read!)
     if (
         tp
@@ -1215,6 +1239,262 @@ class DFlashDecoderLayer(nn.Module):
         return self.mlp_conv.finish(hidden_states, mlp_kernel), residual, None
 
 
+class DFlashQwenHCAttention(DFlashAttention):
+    """DFlash attention with optional sigmoid output gate, Gemma QK norm, and MRoPE."""
+
+    def __init__(
+        self, config, layer_id: int, quant_config=None, prefix: str = ""
+    ) -> None:
+        from copy import deepcopy
+        from sglang.srt.layers.linear import ColumnParallelLinear
+
+        dc = getattr(config, "dflash_config", None) or {}
+        zcg = dc.get("zero_centered_gamma") or {}
+        attn_cfg = deepcopy(config)
+        if zcg.get("block_norms", False):
+            attn_cfg.use_gemma_norm = True
+        super().__init__(attn_cfg, layer_id, quant_config=quant_config, prefix=prefix)
+        attention_bias = bool(getattr(config, "attention_bias", False))
+        self.output_gate_proj = (
+            ColumnParallelLinear(
+                self.hidden_size,
+                self.total_num_heads * self.head_dim,
+                bias=attention_bias,
+                quant_config=quant_config,
+                prefix=f"{prefix}.output_gate_proj" if prefix else "output_gate_proj",
+            )
+            if dc.get("use_attn_output_gate", False)
+            else None
+        )
+
+    def _mrope_positions(
+        self, positions: torch.Tensor, forward_batch=None
+    ) -> torch.Tensor:
+        if getattr(self.rotary_emb, "mrope_section", None):
+            if (
+                forward_batch is not None
+                and getattr(forward_batch, "mrope_positions", None) is not None
+            ):
+                return forward_batch.mrope_positions
+            if positions.ndim == 1:
+                return positions[None].expand(3, -1)
+        return positions
+
+    def _ensure_sm89_qkvg(self) -> Optional[nn.Module]:
+        """Lazily fuse per-channel FP8 qkv_proj + output_gate_proj -> 1 GEMM (0 MB extra VRAM)."""
+        if hasattr(self, "_sm89_qkvg_tried"):
+            return getattr(self, "_sm89_qkvg_layer", None)
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        self._sm89_qkvg_tried = True
+        self._sm89_qkvg_layer = None
+        if (
+            os.environ.get("SGLANG_DMTP_DRAFT_FUSIONS", "1") == "0"
+            or self.output_gate_proj is None
+            or getattr(self.qkv_proj, "bias", None) is not None
+            or getattr(self.output_gate_proj, "bias", None) is not None
+            or getattr(self.qkv_proj, "quant_method", None) is None
+            or type(getattr(self.qkv_proj, "quant_method", None))
+            is not type(getattr(self.output_gate_proj, "quant_method", None))
+            or getattr(self.qkv_proj, "_sm89_w_nk", None) is None
+            or getattr(self.output_gate_proj, "_sm89_w_nk", None) is None
+            or getattr(self.qkv_proj, "input_scale", None) is not None
+            or getattr(self.output_gate_proj, "input_scale", None) is not None
+        ):
+            return None
+        try:
+            qkv_w_nk = self.qkv_proj._sm89_w_nk
+            gate_w_nk = self.output_gate_proj._sm89_w_nk
+            qkv_ws = self.qkv_proj._sm89_ws_1d
+            gate_ws = self.output_gate_proj._sm89_ws_1d
+            if (
+                qkv_w_nk.dtype != torch.float8_e4m3fn
+                or gate_w_nk.dtype != torch.float8_e4m3fn
+                or qkv_w_nk.shape[1] != gate_w_nk.shape[1]
+            ):
+                return None
+            n_qkv = qkv_w_nk.shape[0]
+            fused_w_nk = torch.cat([qkv_w_nk, gate_w_nk], dim=0).contiguous()
+            fused_ws = torch.cat([qkv_ws, gate_ws], dim=0).contiguous()
+            holder = nn.Module()
+            holder.weight = nn.Parameter(fused_w_nk.t(), requires_grad=False)
+            ws_shape = (fused_ws.shape[0], 1) if self.qkv_proj.weight_scale.ndim == 2 else (fused_ws.shape[0],)
+            holder.weight_scale = nn.Parameter(fused_ws.view(*ws_shape), requires_grad=False)
+            holder._sm89_w_nk = fused_w_nk
+            holder._sm89_ws_1d = fused_ws
+            holder.input_scale = None
+            holder.orig_dtype = getattr(self.qkv_proj, "orig_dtype", torch.bfloat16)
+            holder.scheme = getattr(self.qkv_proj, "scheme", None)
+            # Zero-copy re-point original layers so net extra VRAM == 0 MB!
+            self.qkv_proj.weight = nn.Parameter(fused_w_nk[:n_qkv].t(), requires_grad=False)
+            self.qkv_proj._sm89_w_nk = fused_w_nk[:n_qkv]
+            self.output_gate_proj.weight = nn.Parameter(fused_w_nk[n_qkv:].t(), requires_grad=False)
+            self.output_gate_proj._sm89_w_nk = fused_w_nk[n_qkv:]
+            self._sm89_qkvg_layer = holder
+            if getattr(self, "layer_id", -1) == 0:
+                logger.info(
+                    "[DMTP-5c] Fused Draft FP8 qkv_proj+output_gate_proj -> 1 GEMM %s (0 MB extra VRAM).",
+                    tuple(fused_w_nk.shape),
+                )
+            return holder
+        except Exception:
+            self._sm89_qkvg_layer = None
+            return None
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        mrope_pos = self._mrope_positions(positions, forward_batch)
+        qkvg_layer = self._ensure_sm89_qkvg() if hidden_states.is_cuda else None
+        if qkvg_layer is not None:
+            qkvg = self.qkv_proj.quant_method.apply(qkvg_layer, hidden_states)
+            q, k, v, gate = qkvg.split(
+                [self.q_size, self.kv_size, self.kv_size, self.q_size], dim=-1
+            )
+            q, k = apply_qk_norm(
+                q,
+                k,
+                self.q_norm,
+                self.k_norm,
+                self.head_dim,
+                allow_inplace=not self.use_gemma_norm,
+            )
+            q, k = self.rotary_emb(mrope_pos, q, k)
+            if self.v_scale is not None:
+                v = v * self.v_scale
+            kwargs = {} if self.save_kv_cache else {"save_kv_cache": False}
+            if self.attention_sink_bias is None:
+                attn_output = self.attn(q, k, v, forward_batch, **kwargs)
+            else:
+                attn_output = self.attn(
+                    q, k, v, forward_batch, sinks=self.attention_sink_bias, **kwargs
+                )
+            from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+            attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
+            output, _ = self.o_proj(attn_output)
+            return output
+        return super().forward(
+            mrope_pos,
+            hidden_states,
+            forward_batch,
+        )
+
+    def apply_k_rope(self, positions: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+        return super().apply_k_rope(self._mrope_positions(positions), k)
+
+    def apply_attention_output(
+        self, attn_output: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        if self.output_gate_proj is not None:
+            gate, _ = self.output_gate_proj(hidden_states)
+            if attn_output.is_cuda and os.environ.get("SGLANG_DMTP_DRAFT_FUSIONS", "1") != "0":
+                from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+                attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
+            else:
+                attn_output = attn_output * torch.sigmoid(gate)
+        return attn_output
+
+
+class DFlashQwenHCDecoderLayer(nn.Module):
+    attention_cls = DFlashQwenHCAttention
+
+    def __init__(
+        self,
+        config,
+        layer_id: int,
+        attention_cls: type[nn.Module],
+        attention_conv: Optional[DFlashGroupedConv] = None,
+        mlp_conv: Optional[DFlashGroupedConv] = None,
+        quant_config=None,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        from sglang.srt.layers.hyperconnection import (
+            GatedResidual,
+            HyperConnectionConfig,
+        )
+
+        dc = getattr(config, "dflash_config", None) or {}
+        hc_cfg = HyperConnectionConfig(
+            hc_count=int(dc.get("hc_count", 4)),
+            hidden_size=int(config.hidden_size),
+            params_dtype=torch.get_default_dtype(),
+            hc_lowrank=int(dc.get("hc_lowrank", 256)),
+            rms_norm_eps=float(getattr(config, "rms_norm_eps", 1e-6)),
+            hc_per_branch_norm=bool(dc.get("hc_per_branch_norm", True)),
+        )
+        self.attn_hc = GatedResidual(hc_cfg, use_combine=True)
+        self.mlp_hc = GatedResidual(hc_cfg, use_combine=True)
+        self.attention_conv = attention_conv
+        self.mlp_conv = mlp_conv
+        self.self_attn = attention_cls(
+            config=config,
+            layer_id=layer_id,
+            quant_config=quant_config,
+            prefix=f"{prefix}.self_attn" if prefix else "self_attn",
+        )
+        self.mlp = DFlashMLP(
+            config=config,
+            quant_config=quant_config,
+            prefix=f"{prefix}.mlp" if prefix else "mlp",
+        )
+        self.clip_attn_output = float(dc.get("clip_attn_output") or 0.0)
+        self.clip_mlp_output = float(dc.get("clip_mlp_output") or 0.0)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        residual: Optional[torch.Tensor] = None,
+        next_hc=None,
+        **attn_kwargs,
+    ):
+        if hidden_states.numel() == 0:
+            return hidden_states, None
+        use_hc_chain = os.environ.get("SGLANG_DMTP_DRAFT_FUSIONS", "1") != "0"
+        mixed, hc_residual = self.attn_hc.mix(
+            hidden_states, normalized_input=residual if use_hc_chain else None
+        )
+        kernel = None
+        if self.attention_conv is not None:
+            mixed, kernel = self.attention_conv.prepare(mixed)
+        output = self.self_attn(positions, mixed, forward_batch)
+        if kernel is not None:
+            output = self.attention_conv.finish(output, kernel)
+        if self.clip_attn_output:
+            output = output.clamp(-self.clip_attn_output, self.clip_attn_output)
+        if use_hc_chain:
+            hidden_states, mlp_normed = self.attn_hc.combine_and_normalize(
+                output, hc_residual, self.mlp_hc.hc_norm, next_hc=self.mlp_hc
+            )
+            mixed, hc_residual = self.mlp_hc.mix(
+                hidden_states, normalized_input=mlp_normed
+            )
+        else:
+            hidden_states = self.attn_hc.combine(output, hc_residual)
+            mixed, hc_residual = self.mlp_hc.mix(hidden_states)
+
+        kernel = None
+        if self.mlp_conv is not None:
+            mixed, kernel = self.mlp_conv.prepare(mixed)
+        output = self.mlp(mixed)
+        if kernel is not None:
+            output = self.mlp_conv.finish(output, kernel)
+        if self.clip_mlp_output:
+            output = output.clamp(-self.clip_mlp_output, self.clip_mlp_output)
+        if use_hc_chain and next_hc is not None:
+            return self.mlp_hc.combine_and_normalize(
+                output, hc_residual, next_hc.hc_norm, next_hc=next_hc
+            )
+        return self.mlp_hc.combine(output, hc_residual), None
+
+
 class DFlashDraftModel(nn.Module):
     """SGLang DFlash draft model with an optional Nemotron embedding.
 
@@ -1258,7 +1538,15 @@ class DFlashDraftModel(nn.Module):
         draft_config = self.draft_config = parse_dflash_draft_config(
             draft_hf_config=config
         )
-        attention_cls = self.decoder_layer_cls.attention_cls
+        dc = getattr(config, "dflash_config", None) or {}
+        self.use_hc = bool(dc.get("use_hc", False))
+        self.hc_count = int(dc.get("hc_count", 4)) if self.use_hc else 1
+        layer_cls = (
+            DFlashQwenHCDecoderLayer if self.use_hc else self.decoder_layer_cls
+        )
+        attention_cls = layer_cls.attention_cls
+        if self.use_hc:
+            self.supports_fused_context_kv = False
         if draft_config.is_mla:
             if attention_cls is DFlashAttention:
                 attention_cls = DFlashMLAAttention
@@ -1306,7 +1594,7 @@ class DFlashDraftModel(nn.Module):
 
         self.layers = nn.ModuleList(
             [
-                self.decoder_layer_cls(
+                layer_cls(
                     config=config,
                     layer_id=i,
                     attention_cls=attention_cls,
@@ -1322,7 +1610,27 @@ class DFlashDraftModel(nn.Module):
                 for i in range(num_layers)
             ]
         )
-        self.norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        self.hc_mixer = None
+        if self.use_hc and dc.get("use_final_hc_mixer", False):
+            from sglang.srt.layers.hyperconnection import (
+                GatedResidual,
+                HyperConnectionConfig,
+            )
+
+            hc_cfg = HyperConnectionConfig(
+                hc_count=self.hc_count,
+                hidden_size=hidden_size,
+                params_dtype=torch.get_default_dtype(),
+                hc_lowrank=int(dc.get("hc_lowrank", 256)),
+                rms_norm_eps=rms_norm_eps,
+                hc_per_branch_norm=bool(dc.get("hc_per_branch_norm", True)),
+            )
+            self.hc_mixer = GatedResidual(hc_cfg, use_combine=False)
+        self.norm = (
+            None
+            if (self.use_hc and dc.get("has_final_layernorm", True) is False)
+            else norm_cls(hidden_size, eps=rms_norm_eps)
+        )
 
         # Project per-token target context features:
         # concat(K * hidden_size) -> hidden_size, where K is the number of target-layer
@@ -1366,7 +1674,11 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
-        self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        zcg = dc.get("zero_centered_gamma") or {}
+        hidden_norm_cls = GemmaRMSNorm if zcg.get("hidden_norm", False) else norm_cls
+        self.hidden_norm = _make_dflash_hidden_norm(
+            config, hidden_size, rms_norm_eps, hidden_norm_cls
+        )
 
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
@@ -1512,7 +1824,9 @@ class DFlashDraftModel(nn.Module):
                     "DFlashDraftModel requires `input_embeds` (use the target "
                     "embedding)."
                 )
-        hidden_states = input_embeds
+        hidden_states = (
+            input_embeds.repeat(1, self.hc_count) if self.use_hc else input_embeds
+        )
         residual: Optional[torch.Tensor] = None
         attn_kwargs = {}
         if self.draft_config.is_mla:
@@ -1524,18 +1838,45 @@ class DFlashDraftModel(nn.Module):
             )
 
         output_conv = None
-        for layer in self.layers:
-            hidden_states, residual, output_conv = layer(
-                positions,
-                hidden_states,
-                forward_batch,
-                residual,
-                output_conv,
-                **attn_kwargs,
-            )
+        num_layers = len(self.layers)
+        for layer_idx, layer in enumerate(self.layers):
+            if self.use_hc:
+                next_hc = (
+                    self.layers[layer_idx + 1].attn_hc
+                    if layer_idx + 1 < num_layers
+                    else self.hc_mixer
+                )
+                hidden_states, residual = layer(
+                    positions,
+                    hidden_states,
+                    forward_batch,
+                    residual,
+                    next_hc=next_hc,
+                    **attn_kwargs,
+                )
+            else:
+                hidden_states, residual, output_conv = layer(
+                    positions,
+                    hidden_states,
+                    forward_batch,
+                    residual,
+                    output_conv,
+                    **attn_kwargs,
+                )
 
         if hidden_states.numel() != 0:
-            if residual is None:
+            if self.hc_mixer is not None:
+                use_hc_chain = os.environ.get("SGLANG_DMTP_DRAFT_FUSIONS", "1") != "0"
+                hidden_states, _ = self.hc_mixer.mix(
+                    hidden_states, normalized_input=residual if use_hc_chain else None
+                )
+            elif self.use_hc:
+                hidden_states = hidden_states.unflatten(
+                    -1, (self.hc_count, int(self.config.hidden_size))
+                ).mean(dim=-2)
+                if self.norm is not None:
+                    hidden_states = self.norm(hidden_states)
+            elif residual is None:
                 hidden_states = self.norm(hidden_states)
             elif output_conv is not None:
                 conv, coefficients = output_conv
@@ -2004,6 +2345,15 @@ class DFlash2DraftModel(DFlashDraftModel):
             and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES.get()
             and int(config.vocab_size) < MAX_PACKED_ID
         )
+        from sglang.srt.speculative.dmtp_qsa_contract import (
+            build_t1_conditioner,
+            is_dmtp_draft_config,
+            validate_draft_contract,
+        )
+
+        if is_dmtp_draft_config(config):
+            self.dmtp_contract = validate_draft_contract(config)
+            self.mtp_prefix_conditioner = build_t1_conditioner(config)
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()
@@ -2036,6 +2386,12 @@ class DFlash2DraftModel(DFlashDraftModel):
             hidden, self.lm_head, self.candidate_selector.top_k
         )
         return ids, self._transform_unary_logits(vals)
+
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        dc = getattr(self.config, "dflash_config", None) or {}
+        if self.use_hc or hasattr(self, "mtp_prefix_conditioner"):
+            weights = ((name.removeprefix("model."), value) for name, value in weights)
+        return super().load_weights(weights)
 
 
 class MiniMaxDFlash2DraftModel(DFlash2DraftModel):

@@ -223,3 +223,8 @@ def normalize_qwen4_config_dict(config_dict: dict) -> Optional[dict]:
     if isinstance(vision_config, dict):
         vision_config["model_type"] = Qwen4ExpVisionConfig.model_type
     return normalized
+
+
+class Qwen4DMTPDraftConfig(PretrainedConfig):
+    model_type = "qwen4_dmtp_draft"
+

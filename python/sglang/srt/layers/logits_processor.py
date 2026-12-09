@@ -234,6 +234,8 @@ class LogitsProcessorOutput:
     # Used by speculative decoding (EAGLE)
     # The last hidden layers
     hidden_states: Optional[torch.Tensor] = None
+    # Separate from DFlash's completed-layer means and from the H-wide head input.
+    dmtp_target_hc: Optional[torch.Tensor] = None
 
     # Original flattened token indices when only a subset of hidden rows is captured.
     hidden_states_token_indices: Optional[torch.Tensor] = None
@@ -1496,6 +1498,56 @@ class LogitsProcessor(nn.Module):
             return merge_row_argmax_shards(gathered)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
+
+
+    def deferred_bf16_topk_lse_probs(
+        self,
+        logits: torch.Tensor,
+        *,
+        sampling_info,
+        max_k: int,
+        repeat_factor: int,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """DMTP-4: Compute exact BF16 lm_head + single-pass fused Top-K + full-vocab LSE
+        + Top-P/Min-P probabilities without casting 254 MB logits to FP32 or allocating
+        dense target_probs! Returns (probs [M, K], ids [M, K]) or None to fall back.
+        """
+        if self.do_tensor_parallel_all_gather or self.final_logit_softcapping:
+            return None
+        _cs_head = getattr(self, "_sm89_cs_deferred_lm_head", None)
+        if (
+            _cs_head is not None
+            and logits.is_cuda
+            and logits.dtype == torch.bfloat16
+            and logits.dim() == 2
+            and logits.shape[-1] == _cs_head._sm89_cs_i8_w.shape[1]
+        ):
+            logits = self._compute_lm_head(logits, _cs_head, None, out=None)
+            if self.logit_scale is not None:
+                logits.mul_(self.logit_scale)
+        if not (logits.is_cuda and logits.dtype == torch.bfloat16 and logits.dim() == 2):
+            return None
+        if logits.shape[-1] > self.vocab_size:
+            logits = logits[:, : self.vocab_size]
+        if int(max_k) >= int(logits.shape[-1]):
+            return None
+        from sglang.srt.layers.sm89_qwen4_p5_helpers import sm89_bf16_topk_lse_probs
+
+        res = sm89_bf16_topk_lse_probs(
+            logits,
+            sampling_info.temperatures,
+            sampling_info.top_ks,
+            sampling_info.top_ps,
+            sampling_info.min_ps if sampling_info.need_min_p_sampling else None,
+            int(max_k),
+            int(repeat_factor),
+            bool(sampling_info.need_top_p_sampling),
+            bool(sampling_info.need_min_p_sampling),
+        )
+        if res is None:
+            return None
+        t_probs, _t_vals, t_ids = res
+        return t_probs, t_ids
 
     def deferred_local_argmax(self, logits: torch.Tensor) -> torch.Tensor:
         """This rank's row maxima of a target-verify vocab shard: fp32 [num_tokens, 2]

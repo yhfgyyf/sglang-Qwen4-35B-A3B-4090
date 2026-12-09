@@ -2463,6 +2463,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         layer,
         forward_batch,
         topk_indices: torch.Tensor,
+        metadata_override=None,
     ) -> torch.Tensor:
         pool = self.token_to_kv_pool
         fp4_kv = self._fp4_kv(layer.layer_id)
@@ -2472,7 +2473,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             kv_scales = None
         else:
             k_buffer, v_buffer, kv_scales = fp4_kv
-        metadata = self._resolve_metadata(forward_batch)
+        metadata = (
+            metadata_override
+            if metadata_override is not None
+            else self._resolve_metadata(forward_batch)
+        )
         topk_indices = self._expand_block_indices(topk_indices, metadata)
         if _is_npu or not q.is_cuda:
             slots = self._logical_to_physical(topk_indices, metadata)
@@ -2623,10 +2628,13 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch,
             topk,
         )
+        _mtp_last_tok = bool(
+            getattr(getattr(self.runner, "model", None), "_dmtp_last_token_decode", False)
+        )
         scratch_capacity = (
-            self._cuda_graph_max_tokens * topk
-            if metadata.is_cuda_graph
-            else batch * topk
+            batch * topk
+            if (not metadata.is_cuda_graph or _mtp_last_tok)
+            else self._cuda_graph_max_tokens * topk
         )
         packed_k, packed_v = self._get_fa2_scratch(
             scratch_capacity,

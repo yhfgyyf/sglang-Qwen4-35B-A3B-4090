@@ -569,7 +569,10 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 # Window rows go by the owner's ids: the copy translates them
                 # when it is submitted, after any page move.
                 self._swa_backup_index_mapper = lambda ids: ids
-        self.is_eagle = params.is_eagle and TREE_STATE not in families
+        self.is_eagle = params.is_eagle and (
+            TREE_STATE not in families
+            or getattr(params, "allow_bigram_with_mamba", False)
+        )
 
         # The cache owns allocation; keep its allocator for resolving current
         # unified SWA addresses when building a host backup.

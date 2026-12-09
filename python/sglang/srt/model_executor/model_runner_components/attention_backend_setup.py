@@ -49,6 +49,7 @@ def configure_aux_hidden_state_capture(
     dflash_use_aux_hidden_state: bool,
     dflash_target_layer_ids,
     is_dspark: bool,
+    dflash_target_hidden_source=None,
 ) -> None:
     """Configure auxiliary hidden state capture for speculative decoding.
 
@@ -67,7 +68,16 @@ def configure_aux_hidden_state_capture(
         if is_dspark and hasattr(model, "set_dspark_layers_to_capture"):
             model.set_dspark_layers_to_capture(dflash_target_layer_ids)
         elif hasattr(model, "set_dflash_layers_to_capture"):
-            model.set_dflash_layers_to_capture(dflash_target_layer_ids)
+            import inspect
+
+            sig = inspect.signature(model.set_dflash_layers_to_capture)
+            if "target_hidden_source" in sig.parameters:
+                model.set_dflash_layers_to_capture(
+                    dflash_target_layer_ids,
+                    target_hidden_source=dflash_target_hidden_source,
+                )
+            else:
+                model.set_dflash_layers_to_capture(dflash_target_layer_ids)
         else:
             raise ValueError(
                 f"Model {model.__class__.__name__} implements neither "

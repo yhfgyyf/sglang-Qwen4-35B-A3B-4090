@@ -1913,9 +1913,13 @@ class Qwen4ExpLayerExtensionMixin:
             if self._hc_norms is not None and self.ple is None
             else None
         )
-        return self.attn_hyper_connection.mix(
+        mixed, hc_residual = self.attn_hyper_connection.mix(
             residual, normalized_input=normalized_input
         )
+        sink = getattr(self, "_dflash_post_next_hc_mix_sink", None)
+        if sink is not None:
+            sink.append(mixed.clone())
+        return mixed, hc_residual
 
     def _attn_combine(self, hidden_states, residuals):
         if self._hc_norms is None:
@@ -2340,6 +2344,14 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
     def _build_embed_tokens(self, config: Qwen4ExpTextConfig) -> nn.Module:
         if not self.pp_group.is_first_rank:
             return PPMissingLayer()
+        if os.environ.get("SGLANG_DMTP_MTP_META_SHARED") == "1":
+            with torch.device("meta"):
+                return VocabParallelEmbedding(
+                    config.vocab_size,
+                    config.hidden_size,
+                    org_num_embeddings=config.vocab_size,
+                    use_attn_tp_group=is_dp_attention_enabled(),
+                )
         return VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -2456,21 +2468,33 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             elif self.pp_group.is_last_rank:
                 next_norm = self.hyper_connection_mixer.hc_norm
                 next_hc = self.hyper_connection_mixer
-            with (
-                get_global_expert_distribution_recorder().with_current_layer(i),
-                layer.hc_norms(normalized_input, next_norm, next_hc) as norms,
-            ):
-                hidden_states = layer(
-                    positions=positions,
-                    hidden_states=hidden_states,
-                    forward_batch=forward_batch,
-                    ple_batch=ple_batch,
-                    captured_last_layer_outputs=(
-                        aux_hidden_states
-                        if getattr(layer, "_is_layer_to_capture", False)
-                        else None
-                    ),
-                )
+            dflash_source = getattr(self, "_dflash_target_hidden_source", None)
+            dflash_ids = getattr(self, "_dflash_completed_layer_ids", ())
+            capture_post_next = (
+                dflash_source == "post_next_hc_mix" and (i - 1) in dflash_ids
+            )
+            if capture_post_next:
+                assert not shards_rows, "DFlash2 capture is validated for TP-only"
+                layer._dflash_post_next_hc_mix_sink = aux_hidden_states
+            try:
+                with (
+                    get_global_expert_distribution_recorder().with_current_layer(i),
+                    layer.hc_norms(normalized_input, next_norm, next_hc) as norms,
+                ):
+                    hidden_states = layer(
+                        positions=positions,
+                        hidden_states=hidden_states,
+                        forward_batch=forward_batch,
+                        ple_batch=ple_batch,
+                        captured_last_layer_outputs=(
+                            aux_hidden_states
+                            if getattr(layer, "_is_layer_to_capture", False)
+                            else None
+                        ),
+                    )
+            finally:
+                if capture_post_next:
+                    layer._dflash_post_next_hc_mix_sink = None
 
             normalized_input = norms.output
 
@@ -2502,6 +2526,16 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 if capture is not None and capture.need_capture()
                 else None
             )
+        if getattr(self, "_dmtp_capture_hc", False):
+            self.last_dmtp_hc = (
+                hc_hidden_states.clone() if hc_hidden_states is not None else None
+            )
+        dflash_ids = getattr(self, "_dflash_completed_layer_ids", ())
+        if (
+            getattr(self, "_dflash_target_hidden_source", None) == "post_next_hc_mix"
+            and (len(self.layers) - 1) in dflash_ids
+        ):
+            aux_hidden_states.append(hidden_states.clone())
         if not forward_batch.forward_mode.is_idle():
             self.last_aux_hidden_states = aux_hidden_states
             return hidden_states, hc_hidden_states
@@ -2520,6 +2554,7 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
     ) -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
         self.last_hc_hidden_states = None
+        self.last_dmtp_hc = None
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -2551,6 +2586,7 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         input_deepstack_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         self.last_hc_hidden_states = None
+        self.last_dmtp_hc = None
         # mm routine passes input_ids=None; PLE needs the real ids.
         if input_ids is None:
             input_ids = forward_batch.input_ids
@@ -2612,6 +2648,23 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         head = self.lm_head.weight if self.pp_group.is_last_rank else None
         return embed, head
 
+    def set_dflash_layers_to_capture(self, layer_ids, target_hidden_source=None):
+        if target_hidden_source == "post_next_hc_mix":
+            assert self.pp_group.is_last_rank
+            ids = [int(i) for i in layer_ids]
+            if not ids or any(i < 0 or i >= len(self.model.layers) for i in ids):
+                raise ValueError(
+                    f"Invalid Qwen4 DFlash layer_ids={ids} for {len(self.model.layers)} layers"
+                )
+            self.capture_aux_hidden_states = True
+            self.model._dflash_completed_layer_ids = tuple(ids)
+            self.model._dflash_target_hidden_source = target_hidden_source
+            self.model.layers_to_capture = list(ids)
+            for layer in self.model.layers:
+                layer._is_layer_to_capture = False
+            return
+        super().set_dflash_layers_to_capture(layer_ids)
+
     @torch.no_grad()
     def forward(
         self,
@@ -2635,6 +2688,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             and isinstance(output, LogitsProcessorOutput)
         ):
             output.hidden_states = hc_hidden_states
+        if getattr(self.model, "_dmtp_capture_hc", False) and isinstance(
+            output, LogitsProcessorOutput
+        ):
+            output.dmtp_target_hc = self.model.last_dmtp_hc
         return output
 
     def _load_qwen4_exp_ple_buffer(
@@ -3053,20 +3110,25 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 _p5_freed = True
         _lm_fp8_mode = _os.environ.get("SGLANG_QWEN4_FP8_LM_HEAD", "0")
         _cs_lm_env = _os.environ.get("SGLANG_QWEN4_SM89_CS_LM_HEAD", "1")
+        _w4_lm_env = _os.environ.get("SGLANG_DMTP_W4_LMHEAD", "1")
         if hasattr(self, "lm_head") and self.lm_head is not None:
-            if (_lm_fp8_mode == "draft" and _cs_lm_env != "0") or (
+            from sglang.srt.layers.sm89_qwen4_p5_helpers import (
+                prepare_sm89_fp8_lm_head,
+                prepare_sm89_int8_cs_lm_head,
+                prepare_sm89_w4_draft_lm_head,
+            )
+            _want_cs_i8 = (_lm_fp8_mode == "draft" and _cs_lm_env != "0") or (
                 _lm_fp8_mode == "0" and _os.environ.get("SGLANG_QWEN4_SM89_CS_LM_HEAD", "0") == "1"
-            ):
-                from sglang.srt.layers.sm89_qwen4_p5_helpers import (
-                    prepare_sm89_fp8_lm_head,
-                    prepare_sm89_int8_cs_lm_head,
-                )
-                if prepare_sm89_int8_cs_lm_head(self.lm_head):
-                    _p5_freed = True
-                elif _lm_fp8_mode == "draft" and prepare_sm89_fp8_lm_head(self.lm_head, "draft"):
-                    _p5_freed = True
+            )
+            _cs_ok = False
+            _w4_ok = False
+            if _want_cs_i8:
+                _cs_ok = bool(prepare_sm89_int8_cs_lm_head(self.lm_head))
+            if _w4_lm_env != "0" and (_lm_fp8_mode in ("draft", "w4") or _cs_ok):
+                _w4_ok = bool(prepare_sm89_w4_draft_lm_head(self.lm_head))
+            if _cs_ok or _w4_ok:
+                _p5_freed = True
             elif _lm_fp8_mode in ("draft", "both"):
-                from sglang.srt.layers.sm89_qwen4_p5_helpers import prepare_sm89_fp8_lm_head
                 if prepare_sm89_fp8_lm_head(self.lm_head, _lm_fp8_mode):
                     _p5_freed = True
         if _p5_freed and torch.cuda.is_available():
@@ -3092,4 +3154,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         )
 
 
-EntryClass = [Qwen4ExpForConditionalGeneration]
+class Qwen4MoeForConditionalGeneration(Qwen4ExpForConditionalGeneration):
+    pass
+
+
+EntryClass = [Qwen4ExpForConditionalGeneration, Qwen4MoeForConditionalGeneration]
