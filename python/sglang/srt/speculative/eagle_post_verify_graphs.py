@@ -159,6 +159,7 @@ class EaglePostVerifyGraphs:
             logits_output.next_token_logits.data_ptr(),
             # shards borrow the full logits storage, so the pointer alone is ambiguous
             logits_output.next_token_logits_vocab_shard is not None,
+            getattr(logits_output, "_sm89_deferred_target_lp", None) is not None,
         )
 
     def _make_slot(
@@ -184,6 +185,7 @@ class EaglePostVerifyGraphs:
             return_logprob=bool(batch.return_logprob),
             logits=logits_output.next_token_logits,
             vocab_shard=logits_output.next_token_logits_vocab_shard,
+            deferred_target_lp=getattr(logits_output, "_sm89_deferred_target_lp", None),
             staged=staged,
             device=batch.device,
             forward_mode=batch.forward_mode,
@@ -300,6 +302,7 @@ def _sample(slot: SimpleNamespace, speculative_runtime_hooks: Any) -> tuple:
             logits_output=SimpleNamespace(
                 next_token_logits=slot.logits,
                 next_token_logits_vocab_shard=slot.vocab_shard,
+                _sm89_deferred_target_lp=slot.deferred_target_lp,
             ),
             grammar_mask=None,
             # Post-verify graph eligibility excludes every watermark round.

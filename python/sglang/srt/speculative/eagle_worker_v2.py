@@ -1,5 +1,6 @@
 import contextlib
 import logging
+import os
 import time
 from typing import Callable, List, Optional
 
@@ -231,23 +232,37 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Only the last target PP stage loads the draft. Capture its TP group
         # before draft_pp_context hides the target's pipeline topology.
         load_group = get_pp_stage_load_group()
-        with (
-            draft_tp_context(self.parallel_layout),
-            draft_pp_context(),
-            speculative_moe_backend_context(),
-            speculative_moe_a2a_backend_context(),
-            draft_model_build_scope(),
-        ):
-            self.draft_worker = TpModelWorker(
-                server_args=server_args,
-                gpu_id=gpu_id,
-                nccl_port=nccl_port,
-                is_draft_worker=True,
-                # The draft runs at absolute target positions.
-                context_length=target_worker.model_runner.model_config.context_len,
-                random_seed=target_worker.random_seed,
-                load_group=load_group,
-            )
+        _mtp_meta_early = (
+            (self.speculative_algorithm.is_eagle() and "Qwen4Exp" in type(target_worker.model_runner.model).__name__)
+            and os.environ.get("SGLANG_MTP_OPT_EARLY_SHARE", "1") != "0"
+        )
+        _prev_meta_shared = os.environ.get("SGLANG_DMTP_MTP_META_SHARED")
+        if _mtp_meta_early:
+            os.environ["SGLANG_DMTP_MTP_META_SHARED"] = "1"
+        try:
+            with (
+                draft_tp_context(self.parallel_layout),
+                draft_pp_context(),
+                speculative_moe_backend_context(),
+                speculative_moe_a2a_backend_context(),
+                draft_model_build_scope(),
+            ):
+                self.draft_worker = TpModelWorker(
+                    server_args=server_args,
+                    gpu_id=gpu_id,
+                    nccl_port=nccl_port,
+                    is_draft_worker=True,
+                    # The draft runs at absolute target positions.
+                    context_length=target_worker.model_runner.model_config.context_len,
+                    random_seed=target_worker.random_seed,
+                    load_group=load_group,
+                )
+        finally:
+            if _mtp_meta_early:
+                if _prev_meta_shared is None:
+                    os.environ.pop("SGLANG_DMTP_MTP_META_SHARED", None)
+                else:
+                    os.environ["SGLANG_DMTP_MTP_META_SHARED"] = _prev_meta_shared
 
         # Alias for better readability
         self.draft_runner = self.draft_worker.model_runner
@@ -266,8 +281,63 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         """Under embedding replication the draft loads its own full embedding table on
         every rank. Share the target's now, so that copy is freed before the scheduler
         sizes the KV pool instead of after."""
-        if envs.SGLANG_ENABLE_EMBED_REPLICATION.get():
+        _is_qwen4_mtp = type(self.draft_runner.model).__name__ == "Qwen4ExpForCausalLMMTP"
+        if envs.SGLANG_ENABLE_EMBED_REPLICATION.get() or (
+            _is_qwen4_mtp and os.environ.get("SGLANG_MTP_OPT_EARLY_SHARE", "1") != "0"
+        ):
             self._share_target_embed_and_head()
+        if _is_qwen4_mtp:
+            self._configure_qwen4_mtp_sm89_opts()
+
+    def _configure_qwen4_mtp_sm89_opts(self):
+        """Zero-extra-VRAM SM89 optimizations for Qwen4ExpForCausalLMMTP."""
+        draft_model = self.draft_runner.model
+        target_model = self.target_worker.model_runner.model
+
+        # MTP-0: Convert BF16 MTP MoE (1.61 GB) -> SM89 Block-128 FP8 (805 MB) BEFORE KV sizing!
+        if os.environ.get("SGLANG_MTP_OPT_MOE_FP8", "1") != "0":
+            from sglang.srt.speculative.dmtp_mtp_nvfp4_moe import maybe_convert_mtp_moe_to_nvfp4
+            _prev_q = os.environ.get("SGLANG_DMTP_MTP_MOE_QUANT")
+            if _prev_q is None:
+                os.environ["SGLANG_DMTP_MTP_MOE_QUANT"] = "fp8"
+            try:
+                maybe_convert_mtp_moe_to_nvfp4(draft_model)
+            finally:
+                if _prev_q is None:
+                    os.environ.pop("SGLANG_DMTP_MTP_MOE_QUANT", None)
+
+        # MTP-2: Enable 100% mathematically equivalent Last-Token draft_extend_for_decode
+        if os.environ.get("SGLANG_MTP_LAST_TOKEN_EXTEND", "1") != "0":
+            from sglang.srt.speculative.dmtp_qsa_last_token import supports_last_token_decode
+            if supports_last_token_decode(draft_model, get_parallel()):
+                draft_model._dmtp_last_token_decode = True
+                logger.info("[MTP-OPT] Enabled Last-Token QSA draft_extend_for_decode (with QSA index sharing + split QKV)")
+
+        # MTP-3: Enable Target Verify defer_verify_gather (100% Bit-Exact CS-INT8 ArgMax + Fused BF16 Sparse Top-K)
+        if (
+            os.environ.get("SGLANG_QWEN4_SM89_CS_LM_HEAD", "1") != "0"
+            and get_parallel().tp_size == 1
+            and getattr(getattr(target_model, "lm_head", None), "_sm89_cs_i8_w", None) is not None
+            and hasattr(target_model, "logits_processor")
+        ):
+            target_model.logits_processor.defer_verify_gather = True
+            logger.info("[MTP-OPT] Enabled Target Verify defer_verify_gather (100%% Bit-Exact CS-INT8 ArgMax + Fused BF16 Sparse Top-K)")
+
+        # MTP-4: Enable zero-extra-VRAM fast SM89 INT8 lm_head+argmax on MTP draft/extend (topk==1)
+        _fast_mode = os.environ.get("SGLANG_MTP_FAST_LM_HEAD", "cs_i8").strip().lower()
+        if (
+            _fast_mode in ("cs_i8", "i8_topk")
+            and self.topk == 1
+            and not get_spec().speculative_use_rejection_sampling
+            and self.hot_token_id is None
+            and get_parallel().tp_size == 1
+            and getattr(getattr(draft_model, "lm_head", None), "_sm89_cs_i8_w", None) is not None
+        ):
+            draft_model._sm89_fast_argmax_mode = _fast_mode
+            logger.info("[MTP-OPT] Enabled MTP fast lm_head+argmax (mode=%s, 0 B extra VRAM)", _fast_mode)
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def _share_target_embed_and_head(self):
         self.init_token_map()
@@ -970,7 +1040,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     draft_probs_list.append(probs)
                     forward_batch.positions.add_(1)
                 elif self.topk == 1:
-                    if fold is not None:
+                    if (
+                        logits_output.next_token_logits.dtype in (torch.int32, torch.int64)
+                        and logits_output.next_token_logits.shape[-1] == 1
+                    ):
+                        topk_index = logits_output.next_token_logits.to(torch.int64)
+                        topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+                        forward_batch.positions.add_(1)
+                        if draft_tokens_topk1 is not None:
+                            draft_tokens_topk1[:, i + 1 : i + 2].copy_(topk_index)
+                    elif fold is not None:
                         topk_p, topk_index = fold.finalize(
                             logits_output.next_token_logits,
                             forward_batch.positions,
@@ -1001,11 +1080,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
+                _oob_vocab = (
+                    self.draft_runner.model_config.vocab_size
+                    if logits_output.next_token_logits.dtype in (torch.int32, torch.int64)
+                    and logits_output.next_token_logits.shape[-1] == 1
+                    else logits_output.next_token_logits.shape[-1]
+                )
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    _oob_vocab,
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={_oob_vocab}",
                 )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
@@ -1117,16 +1202,44 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 slots.
         """
         self.draft_runtime.note_draft_extend()
-        if self.can_split_prefill_draft_extend and should_split_prefill_draft_extend(
-            batch,
-            mm_input_embeds=mm_input_embeds,
-            draft_prefill_graph_max_tokens=_prefill_graph_max_tokens(
-                self.draft_runner.prefill_cuda_graph_runner
-            ),
-            target_prefill_graph_max_tokens=_prefill_graph_max_tokens(
-                self.target_worker.model_runner.prefill_cuda_graph_runner
-            ),
-        ):
+        _do_split_prefill = False
+        _is_qsa_split = False
+        if self.can_split_prefill_draft_extend:
+            if type(self.draft_runner.model).__name__ == "Qwen4ExpForCausalLMMTP":
+                _qsa_ratio = int(
+                    getattr(self.draft_runner.token_to_kv_pool, "qsa_compress_ratio", 16)
+                )
+                _do_split_prefill = (
+                    batch.forward_mode == ForwardMode.EXTEND
+                    and batch.input_embeds is None
+                    and batch.replace_embeds is None
+                    and batch.tbo_split_seq_index is None
+                    and mm_input_embeds is None
+                    and all(req.multimodal_inputs is None for req in batch.reqs)
+                    and len(batch.extend_lens) > 0
+                    and min(batch.extend_lens) > _qsa_ratio
+                    and batch.extend_num_tokens >= max(64, 2 * _qsa_ratio)
+                )
+                _is_qsa_split = _do_split_prefill
+            else:
+                _do_split_prefill = should_split_prefill_draft_extend(
+                    batch,
+                    mm_input_embeds=mm_input_embeds,
+                    draft_prefill_graph_max_tokens=_prefill_graph_max_tokens(
+                        self.draft_runner.prefill_cuda_graph_runner
+                    ),
+                    target_prefill_graph_max_tokens=_prefill_graph_max_tokens(
+                        self.target_worker.model_runner.prefill_cuda_graph_runner
+                    ),
+                )
+        if _is_qsa_split:
+            return self._draft_extend_for_prefill_split_qsa(
+                batch,
+                target_hidden_states=target_hidden_states,
+                next_token_ids=next_token_ids,
+                iteration_ids=iteration_ids,
+            )
+        if _do_split_prefill:
             return self._draft_extend_for_prefill_split(
                 batch,
                 target_hidden_states=target_hidden_states,
@@ -1177,6 +1290,22 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 
         model = self.draft_runner.model
+        if (
+            type(model).__name__ == "Qwen4ExpForCausalLMMTP"
+            and os.environ.get("SGLANG_MTP_SPLIT_PREFILL_KV_ONLY", "1") != "0"
+        ):
+            from sglang.srt.speculative.dmtp_qsa_kv_only import supports_kv_only
+            ok = (
+                supports_kv_only(model, get_parallel())
+                and not get_parallel().attn_dp_enabled
+                and not get_parallel().enable_prefill_cp
+                and not get_parallel().dcp_enabled
+                and not get_exec().features.enable_return_indexer_topk
+            )
+            if ok:
+                logger.info("[MTP-OPT] Enabled split prefill KV-only for Qwen4ExpForCausalLMMTP")
+            return ok
+
         kv_cache_dtype = self.draft_runner.kv_cache_dtype
         return (
             isinstance(model, DeepseekV3ForCausalLMNextN)
@@ -1200,6 +1329,117 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # The indexer top-k capturer copies the top-k rows per forward; the KV-only
             # pass computes none. Read the flag: this runs before the capturer exists.
             and not get_exec().features.enable_return_indexer_topk
+        )
+
+    def _draft_extend_for_prefill_split_qsa(
+        self,
+        batch: ScheduleBatch,
+        *,
+        target_hidden_states: torch.Tensor,
+        next_token_ids: torch.Tensor,
+        iteration_ids: Optional[IterationIds],
+    ) -> EagleDraftInput:
+        """QSA-aligned split prefill: kv_batch covers [0 .. kv_len-1] ending on an
+        exact qsa_compress_ratio boundary (KV+indexer only, skipping Q/attn/o_proj/MoE),
+        and last_batch covers the final 1..ratio tokens with prefix_len % ratio == 0."""
+        import copy as _copy
+
+        ratio = int(
+            getattr(self.draft_runner.token_to_kv_pool, "qsa_compress_ratio", 16)
+        )
+        tail_tokens = _eagle_prefill_tail_tokens(batch, next_token_ids)
+        extend_lens = list(batch.extend_lens)
+        prefix_lens = list(batch.prefix_lens)
+        bs = len(extend_lens)
+
+        kv_lens = []
+        tail_lens = []
+        kv_idx_list = []
+        last_idx_list = []
+        pt = 0
+        for p, n in zip(prefix_lens, extend_lens):
+            rem = (p + n) % ratio
+            tl = rem if rem > 0 else ratio
+            kl = n - tl
+            assert kl > 0 and (p + kl) % ratio == 0
+            kv_lens.append(kl)
+            tail_lens.append(tl)
+            kv_idx_list.append(torch.arange(pt, pt + kl, dtype=torch.int64))
+            last_idx_list.append(torch.arange(pt + kl, pt + n, dtype=torch.int64))
+            pt += n
+
+        device = batch.input_ids.device
+        kv_rows = torch.cat(kv_idx_list).to(device, non_blocking=True)
+        last_rows = torch.cat(last_idx_list).to(device, non_blocking=True)
+        tail_lens_cpu = torch.tensor(tail_lens, dtype=batch.seq_lens_cpu.dtype)
+        tail_lens_dev = tail_lens_cpu.to(device, non_blocking=True)
+        total_tail = sum(tail_lens)
+        total_kv = sum(kv_lens)
+
+        kv_batch = _copy.copy(batch)
+        kv_batch.input_ids = batch.input_ids[kv_rows + 1]
+        kv_batch.out_cache_loc = batch.out_cache_loc[kv_rows]
+        kv_batch.extend_lens = kv_lens
+        kv_batch.extend_num_tokens = total_kv
+        kv_batch.seq_lens = batch.seq_lens - tail_lens_dev
+        kv_batch.seq_lens_cpu = batch.seq_lens_cpu - tail_lens_cpu
+        kv_batch.seq_lens_sum = (
+            batch.seq_lens_sum - total_tail if batch.seq_lens_sum is not None else None
+        )
+
+        # Rotate input_ids for last_batch: each row gets next prompt token, final row gets tail_token
+        last_input_ids = torch.empty((total_tail,), dtype=batch.input_ids.dtype, device=device)
+        dst = 0
+        src = 0
+        for kl, tl, i in zip(kv_lens, tail_lens, range(bs)):
+            if tl > 1:
+                last_input_ids[dst : dst + tl - 1].copy_(
+                    batch.input_ids[src + kl + 1 : src + kl + tl]
+                )
+            last_input_ids[dst + tl - 1 : dst + tl].copy_(tail_tokens[i : i + 1])
+            dst += tl
+            src += kl + tl
+
+        last_batch = _copy.copy(batch)
+        last_batch.input_ids = last_input_ids
+        last_batch.out_cache_loc = batch.out_cache_loc[last_rows]
+        last_batch.prefix_lens = [p + kl for p, kl in zip(prefix_lens, kv_lens)]
+        last_batch.extend_lens = tail_lens
+        last_batch.extend_num_tokens = total_tail
+
+        for sub_batch in (kv_batch, last_batch):
+            sub_batch.return_logprob = False
+            sub_batch.extend_input_logprob_token_ids = None
+            if batch.global_num_tokens is not None:
+                sub_batch.global_num_tokens = [sub_batch.extend_num_tokens]
+                sub_batch.global_num_tokens_for_logprob = [bs]
+            if batch.draft_global_num_tokens is not None:
+                sub_batch.draft_global_num_tokens = [sub_batch.extend_num_tokens]
+
+        kv_batch.spec_info = EagleDraftExtendInput(
+            hidden_states=target_hidden_states[kv_rows],
+            num_tokens_per_req=1,
+            num_tokens_for_logprob_per_req=1,
+            kv_only=True,
+        )
+        forward_batch = ForwardBatch.init_new(
+            kv_batch,
+            self.draft_runner,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            return_hidden_states_before_norm=False,
+            iteration_ids=iteration_ids,
+            write_cols=None if iteration_ids is None else kv_rows,
+        )
+        with self._draft_canary_ctx(forward_batch):
+            self.draft_runner.forward(forward_batch)
+
+        return self._run_draft_extend_for_prefill(
+            last_batch,
+            target_hidden_states=target_hidden_states[last_rows],
+            next_token_ids=next_token_ids,
+            mm_input_embeds=None,
+            iteration_ids=iteration_ids,
+            write_cols=None if iteration_ids is None else last_rows,
         )
 
     def _draft_extend_for_prefill_split(
@@ -1324,6 +1564,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 positions=batch.seq_lens,
                 fused=self.use_fused_draft_sample,
             )
+        elif (
+            self.topk == 1
+            and logits_output.next_token_logits.dtype in (torch.int32, torch.int64)
+            and logits_output.next_token_logits.shape[-1] == 1
+        ):
+            probs = None
+            topk_index = logits_output.next_token_logits.to(torch.int64)
+            topk_p = torch.ones_like(topk_index, dtype=torch.float32)
         else:
             probs = renorm_draft_probs(
                 logits_output.next_token_logits, batch.sampling_info, False
@@ -1492,10 +1740,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Reorganize the spec info for the next batch
         if not can_run_decode_cuda_graph:
-            draft_logits_output.next_token_logits = (
-                draft_logits_output.next_token_logits[select_index]
-            )
-            if draft_logits_output.hidden_states is not None:
+            if (
+                draft_logits_output.next_token_logits is not None
+                and draft_logits_output.next_token_logits.shape[0] != select_index.shape[0]
+            ):
+                draft_logits_output.next_token_logits = (
+                    draft_logits_output.next_token_logits[select_index]
+                )
+            if (
+                draft_logits_output.hidden_states is not None
+                and draft_logits_output.hidden_states.shape[0] != select_index.shape[0]
+            ):
                 draft_logits_output.hidden_states = draft_logits_output.hidden_states[
                     select_index
                 ]
@@ -1512,7 +1767,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     positions=batch_result.new_seq_lens,
                     fused=self.use_fused_draft_sample,
                 )
-            if self.topk == 1 and _is_hip:
+            if (
+                self.topk == 1
+                and draft_logits_output.next_token_logits.dtype in (torch.int32, torch.int64)
+                and draft_logits_output.next_token_logits.shape[-1] == 1
+            ):
+                ret_topk_index = draft_logits_output.next_token_logits.to(torch.int64)
+                ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
+            elif self.topk == 1 and _is_hip:
                 ret_topk_p, ret_topk_index = draft_topk1_argmax_only(
                     draft_logits_output.next_token_logits
                 )

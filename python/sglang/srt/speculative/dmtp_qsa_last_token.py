@@ -157,9 +157,13 @@ def forward_last_token_decode(
     if sparse is None:
         return None
 
-    # Do not skip rows if an external consumer expects all N rows of topk_indices
-    captures_selection = getattr(sparse, "should_capture_mtp_sparse_indices", None)
-    if captures_selection is not None and captures_selection(forward_batch):
+    # Support QSA MTP index sharing when num_front_tokens == 0 (standard
+    # EAGLEWorkerV2 DRAFT_EXTEND_V2 where select_index == anchor_rows).
+    captures_selection_fn = getattr(sparse, "should_capture_mtp_sparse_indices", None)
+    captures_selection = bool(
+        captures_selection_fn is not None and captures_selection_fn(forward_batch)
+    )
+    if captures_selection and int(getattr(spec_info, "num_front_tokens", 0)) != 0:
         return None
     should_reuse = getattr(sparse, "should_reuse_mtp_sparse_indices", None)
     if should_reuse is not None and should_reuse(forward_batch):
@@ -184,11 +188,16 @@ def forward_last_token_decode(
     ) as norms:
         widened = layer._widen_streams(fused_hidden)
         attn_in, attn_hc_res = layer._attn_mix(widened)
-        q, k, v, gate = layer._prepare_qkv_gate(
-            positions=positions,
-            hidden_states=attn_in,
-            forward_batch=forward_batch,
-        )
+        if _can_split_bf16_qkv(layer):
+            k, v = prepare_kv_only_bf16(layer, positions, attn_in)
+            q = None
+            gate = None
+        else:
+            q, k, v, gate = layer._prepare_qkv_gate(
+                positions=positions,
+                hidden_states=attn_in,
+                forward_batch=forward_batch,
+            )
         if layer.kv_fp4_quant:
             k = _kv_fp4_round_trip(k, layer.head_dim)
             v = _kv_fp4_round_trip(v, layer.head_dim)
@@ -291,6 +300,20 @@ def forward_last_token_decode(
                 sparse.qsa_profile.budget,
             )
 
+        # Capture each request's anchor row into QSA MTP shared sparse indices
+        # (bit-identical to QwenSparseAttnBackend._capture_mtp_sparse_indices_from_extend_lens).
+        if captures_selection:
+            state = sparse._mtp_shared_sparse_indices
+            request_extend_lens = sparse._capture_extend_seq_lens(forward_batch)[:bs].long()
+            req_pool_rows = forward_batch.req_pool_indices[:bs].long()
+            req_rows = torch.where(
+                (request_extend_lens > 0) & (req_pool_rows > 0),
+                req_pool_rows,
+                state.trash_row,
+            )
+            captured_lens = indexer_metadata.get_seqlens_expanded()[sel]
+            state.capture(topk_sel, req_rows, captured_lens, layer.layer_id)
+
         # Build B-row QSA paged attention metadata view (0-sync, CUDA-graph safe)
         seq_lens_sel = attn_meta.sequence_lengths.index_select(0, sel)
         if attn_meta.row_req_pool_indices is not None:
@@ -327,9 +350,23 @@ def forward_last_token_decode(
             ),
         )
 
-        q_sel = q.index_select(0, sel).reshape(
-            bs, layer.attn.tp_q_head_num, layer.attn.head_dim
-        )
+        if q is None:
+            pos_sel = (
+                positions[:, sel]
+                if positions.ndim == 2
+                else positions.index_select(0, sel)
+            )
+            q_sel_flat, gate_sel = prepare_q_gate_only_bf16(
+                layer, pos_sel, attn_in.index_select(0, sel)
+            )
+            q_sel = q_sel_flat.reshape(
+                bs, layer.attn.tp_q_head_num, layer.attn.head_dim
+            )
+        else:
+            q_sel = q.index_select(0, sel).reshape(
+                bs, layer.attn.tp_q_head_num, layer.attn.head_dim
+            )
+            gate_sel = gate.index_select(0, sel) if gate is not None else None
         attn_out = sparse._forward_paged_attention(
             q_sel,
             layer.attn,
@@ -337,8 +374,7 @@ def forward_last_token_decode(
             topk_sel,
             metadata_override=meta_sel,
         )
-        if gate is not None:
-            gate_sel = gate.index_select(0, sel)
+        if gate_sel is not None:
             if attn_out.is_cuda:
                 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 

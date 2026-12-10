@@ -1037,11 +1037,15 @@ def _tree_accept(
     target_predict = None
     accept_lens = None
     if greedy:
-        target_predict = (
-            sampling_argmax(next_token_logits)
-            if sharded_predict is None
-            else sharded_predict
-        )
+        _def_lp = getattr(logits_output, "_sm89_deferred_target_lp", None)
+        if _def_lp is not None and _def_lp.is_deferred_shard(next_token_logits):
+            target_predict = _def_lp.deferred_argmax(next_token_logits)
+        else:
+            target_predict = (
+                sampling_argmax(next_token_logits)
+                if sharded_predict is None
+                else sharded_predict
+            )
         target_predict = target_predict.reshape(bs, verify_input.draft_token_num)
         if fused_verify:
             accept_lens, accept_index = _chain_accept(
@@ -1111,17 +1115,29 @@ def _tree_accept(
                 target_predict=target_predict,
             )
     elif sparse:
-        from sglang.srt.speculative.uno_utils import (
-            sample_uno_tree_target_tokens,
-        )
+        _def_sparse = getattr(logits_output, "_sm89_deferred_sparse_topk", None)
+        if _def_sparse is not None:
+            from sglang.srt.speculative.spec_utils import fast_sample
 
-        target_predict = sample_uno_tree_target_tokens(
-            next_token_logits=next_token_logits,
-            sampling_info=sampling_info,
-            batch_size=bs,
-            verify_width=verify_input.draft_token_num,
-            max_top_k=uno_target_max_top_k,
-        )
+            _sp_probs, _sp_ids = _def_sparse
+            _, _offsets = fast_sample(_sp_probs)
+            target_predict = (
+                _sp_ids.gather(1, _offsets)
+                .view(bs, verify_input.draft_token_num)
+                .to(candidates.dtype)
+            )
+        else:
+            from sglang.srt.speculative.uno_utils import (
+                sample_uno_tree_target_tokens,
+            )
+
+            target_predict = sample_uno_tree_target_tokens(
+                next_token_logits=next_token_logits,
+                sampling_info=sampling_info,
+                batch_size=bs,
+                verify_width=verify_input.draft_token_num,
+                max_top_k=uno_target_max_top_k,
+            )
         if fused_verify:
             _chain_accept(
                 predict=predict,

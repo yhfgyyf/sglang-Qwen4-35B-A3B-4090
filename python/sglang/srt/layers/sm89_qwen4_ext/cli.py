@@ -99,11 +99,11 @@ def _detect_nvfp4(model_path: str, quant_mode: str) -> bool:
     return "nvfp4" in model_path.lower()
 
 
-def _detect_dmtp(draft_model_path: str, spec_mode: str) -> bool:
-    if spec_mode == "dmtp":
-        return True
-    if spec_mode == "dflash2":
-        return False
+def _detect_spec_mode(draft_model_path: str | None, spec_mode: str) -> str:
+    if spec_mode in ("dmtp", "dflash2", "mtp"):
+        return spec_mode
+    if not draft_model_path:
+        return "mtp"
     cfg_path = Path(draft_model_path) / "config.json"
     if cfg_path.is_file():
         try:
@@ -115,10 +115,12 @@ def _detect_dmtp(draft_model_path: str, spec_mode: str) -> bool:
                 or dcfg.get("mtp")
                 or dcfg.get("mtp_injection_mode")
             ):
-                return True
+                return "dmtp"
         except Exception:
             pass
-    return "dmtp" in draft_model_path.lower()
+    if "dmtp" in draft_model_path.lower():
+        return "dmtp"
+    return "dflash2"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -127,7 +129,8 @@ def main(argv: list[str] | None = None) -> int:
         description=(
             "Launch Qwen4-35B-A3B (NVFP4 or FP8, auto-detected) on single RTX 4090 48GB "
             "with 19 SM89 CUDA extensions, FI-SM89-Opt FlashInfer SM89 GDN, ReplaySSM v8 + Lazy Fold, "
-            "DMTP-FP8 or DFlash2-FP8 speculative decoding (auto-detected), and native NVFP4 Radix Prefix Cache / Memory HiCache."
+            "tri-mode speculative decoding (DMTP-FP8 / DFlash2-FP8 / zero-extra-VRAM Native MTP, auto-detected), "
+            "and native NVFP4 Radix Prefix Cache / Memory HiCache."
         ),
     )
     parser.add_argument(
@@ -137,8 +140,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--draft-model-path",
-        required=True,
-        help="Path to Qwen4-35B-A3B-DMTP-FP8 (recommended) or Qwen4-35B-A3B-Dflash2-FP8 draft weights",
+        default=None,
+        help="Path to Qwen4-35B-A3B-DMTP-FP8 or Qwen4-35B-A3B-Dflash2-FP8 draft weights (omit for Native MTP mode)",
     )
     parser.add_argument(
         "--quant-mode",
@@ -148,9 +151,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--spec-mode",
-        choices=["auto", "dmtp", "dflash2"],
+        choices=["auto", "dmtp", "dflash2", "mtp"],
         default="auto",
-        help="Speculative draft mode (default: auto-detect DMTP vs DFlash2 from draft config.json)",
+        help="Speculative mode: dmtp, dflash2, or native mtp (default: auto-detect; mtp when --draft-model-path is omitted)",
+    )
+    parser.add_argument(
+        "--mtp-steps",
+        type=int,
+        default=3,
+        help="Native MTP speculative steps (default: 3, draft_tokens=steps+1=4, topk=1)",
     )
     parser.add_argument(
         "--draft-kv-cache-dtype",
@@ -200,12 +209,16 @@ def main(argv: list[str] | None = None) -> int:
     args, extra_args = parser.parse_known_args(argv)
 
     is_nvfp4 = _detect_nvfp4(args.model_path, args.quant_mode)
-    is_dmtp = _detect_dmtp(args.draft_model_path, args.spec_mode)
+    resolved_spec = _detect_spec_mode(args.draft_model_path, args.spec_mode)
+    is_dmtp = resolved_spec == "dmtp"
+    is_mtp = resolved_spec == "mtp"
+    if not is_mtp and not args.draft_model_path:
+        parser.error(f"--draft-model-path is required when --spec-mode={resolved_spec}")
 
     served_model_name = args.served_model_name or (
         "Qwen4-35B-A3B-NVFP4" if is_nvfp4 else "Qwen4-35B-A3B-FP8"
     )
-    default_mem_frac = (0.89 if is_dmtp else 0.91) if is_nvfp4 else 0.93
+    default_mem_frac = (0.89 if (is_dmtp or is_mtp) else 0.91) if is_nvfp4 else 0.93
     mem_fraction_static = (
         args.mem_fraction_static
         if args.mem_fraction_static is not None
@@ -224,16 +237,27 @@ def main(argv: list[str] | None = None) -> int:
         if args.max_mamba_cache_size is not None
         else (128 if is_nvfp4 else 48)
     )
+    # MXFP8 host HiCache pool does not pack NEXTN/MTP draft KV layers; default to pure VRAM for MTP.
     hicache_ratio = (
         args.hicache_ratio
         if args.hicache_ratio is not None
-        else (0.0 if is_nvfp4 else 3.0)
+        else (0.0 if (is_nvfp4 or is_mtp) else 3.0)
     )
 
     env = os.environ.copy()
     for k, v in DEFAULT_SM89_SHARED_ENV.items():
         env.setdefault(k, v)
-    if is_dmtp:
+    if is_mtp:
+        env.setdefault("SGLANG_MTP_OPT_EARLY_SHARE", "1")
+        env.setdefault("SGLANG_MTP_OPT_MOE_FP8", "1")
+        env.setdefault("SGLANG_MTP_SPLIT_PREFILL_KV_ONLY", "1")
+        env.setdefault("SGLANG_MTP_LAST_TOKEN_EXTEND", "1")
+        env.setdefault("SGLANG_MTP_FAST_LM_HEAD", "cs_i8")
+        env.setdefault("SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING", "1")
+        env.setdefault("SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST", "1")
+        env.setdefault("SGLANG_DMTP_W4_LMHEAD", "0")
+        env.setdefault("SGLANG_DMTP_DRAFT_W4_LM_HEAD", "0")
+    elif is_dmtp:
         env.setdefault("SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN", "1")
         env.setdefault("SGLANG_DMTP_LAST_TOKEN_MTP", "1")
         env.setdefault("SGLANG_DMTP_MTP_MOE_QUANT", "fp8")
@@ -246,6 +270,9 @@ def main(argv: list[str] | None = None) -> int:
         env.setdefault("SGLANG_DMTP_MTP_MATCH_TARGET_KV", "1")
         env.setdefault("SGLANG_DMTP_SPARSE_ACCEPT", "1")
         env.setdefault("SGLANG_DMTP_HYBRID_SWA_RING", "1")
+    else:
+        env.setdefault("SGLANG_DMTP_W4_LMHEAD", "0")
+        env.setdefault("SGLANG_DMTP_DRAFT_W4_LM_HEAD", "0")
     if is_nvfp4:
         env.setdefault("SGLANG_QWEN4_SM89_MOE", "0")
         env.setdefault("SGLANG_QWEN4_SM89_MOE_V5", "0")
@@ -319,6 +346,29 @@ def main(argv: list[str] | None = None) -> int:
             tiers.append(max_running_requests)
         cg_bs_args = ["--cuda-graph-bs-decode", *(str(x) for x in tiers)]
 
+    if is_mtp:
+        spec_args: list[str] = [
+            "--speculative-algorithm",
+            "NEXTN",
+            "--speculative-num-steps",
+            str(args.mtp_steps),
+            "--speculative-eagle-topk",
+            "1",
+            "--speculative-num-draft-tokens",
+            str(args.mtp_steps + 1),
+        ]
+    else:
+        spec_args = [
+            "--speculative-algorithm",
+            "DFLASH",
+            "--speculative-draft-model-path",
+            args.draft_model_path,
+            "--speculative-num-draft-tokens",
+            "8",
+            "--speculative-draft-kv-cache-dtype",
+            draft_kv_cache_dtype,
+        ]
+
     cmd = [
         sys.executable,
         "-m",
@@ -362,14 +412,7 @@ def main(argv: list[str] | None = None) -> int:
         "--cuda-graph-backend-decode",
         "full",
         *cg_bs_args,
-        "--speculative-algorithm",
-        "DFLASH",
-        "--speculative-draft-model-path",
-        args.draft_model_path,
-        "--speculative-num-draft-tokens",
-        "8",
-        "--speculative-draft-kv-cache-dtype",
-        draft_kv_cache_dtype,
+        *spec_args,
         "--reasoning-parser",
         "qwen4",
         "--tool-call-parser",

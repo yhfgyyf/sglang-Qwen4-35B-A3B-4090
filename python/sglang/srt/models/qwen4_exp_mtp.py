@@ -219,7 +219,9 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             if not forward_batch.forward_mode.is_idle():
                 hidden_states = self._mtp_input_fusion(input_embeds, hidden_states)
 
-            if getattr(self, "_dmtp_prefill_kv_only", False):
+            if getattr(self, "_dmtp_prefill_kv_only", False) or getattr(
+                forward_batch.spec_info, "kv_only", False
+            ):
                 from sglang.srt.speculative.dmtp_qsa_kv_only import forward_kv_only
 
                 return forward_kv_only(self, positions, forward_batch, hidden_states)
@@ -255,6 +257,65 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                     hidden_states, hc_hidden_states = model_output
                 else:
                     hidden_states = model_output
+
+        _fast_argmax_mode = getattr(self, "_sm89_fast_argmax_mode", "")
+        if (
+            _fast_argmax_mode in ("cs_i8", "i8_topk")
+            and not forward_batch.forward_mode.is_idle()
+            and not getattr(self.logits_processor, "enabled", False)
+            and getattr(self.lm_head, "_sm89_cs_i8_w", None) is not None
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.dim() == 2
+        ):
+            if last_tok_out is not None:
+                h_sel = hidden_states
+            elif forward_batch.forward_mode.is_draft_extend_v2():
+                sel_idx = forward_batch.spec_info.select_index
+                if sel_idx is not None and hidden_states.shape[0] != sel_idx.shape[0]:
+                    h_sel = hidden_states[sel_idx]
+                else:
+                    h_sel = hidden_states
+            elif (
+                forward_batch.forward_mode.is_extend()
+                and forward_batch.extend_seq_lens is not None
+                and hidden_states.shape[0] != forward_batch.extend_seq_lens.shape[0]
+            ):
+                last_idx = (
+                    torch.cumsum(forward_batch.extend_seq_lens.to(torch.int64), dim=0) - 1
+                )
+                h_sel = hidden_states[last_idx]
+            else:
+                h_sel = hidden_states
+
+            from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+            from sglang.srt.layers.sm89_qwen4_p5_helpers import (
+                sm89_int8_cs_exact_argmax,
+                sm89_int8_lmhead_fused_topk,
+            )
+
+            _vocab_n = int(self.logits_processor.vocab_size)
+            if _fast_argmax_mode == "cs_i8":
+                _top1 = sm89_int8_cs_exact_argmax(
+                    h_sel, self.lm_head, num_org=_vocab_n
+                ).unsqueeze(-1)
+            else:
+                _, _top1 = sm89_int8_lmhead_fused_topk(
+                    h_sel, self.lm_head, k=1, num_org=_vocab_n
+                )
+            if not getattr(self, "_sm89_fast_argmax_logged", False):
+                self._sm89_fast_argmax_logged = True
+                logger.info(
+                    "[MTP-OPT] Zero-VRAM-overhead MTP fast lm_head+argmax active! mode=%s h_sel=%s vocab=%d",
+                    _fast_argmax_mode,
+                    tuple(h_sel.shape),
+                    _vocab_n,
+                )
+            logits_output = LogitsProcessorOutput(next_token_logits=_top1)
+            self._set_hc_logits_hidden_states(
+                logits_output, hc_hidden_states, forward_batch
+            )
+            return logits_output
 
         if last_tok_out is not None and not getattr(self.logits_processor, "enabled", False):
             # Non-hidden-only path: hidden_states is already [B, H]; pass 0..B-1 select_index

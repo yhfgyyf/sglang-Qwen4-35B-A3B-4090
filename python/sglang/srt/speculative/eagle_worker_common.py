@@ -933,6 +933,58 @@ def run_eagle_verify(
     )
     logits_output = forward_batch_output.logits_output
 
+    _pvg = post_verify_graphs
+    _target_lp = getattr(target_worker.model_runner.model, "logits_processor", None)
+    if (
+        _target_lp is not None
+        and logits_output.next_token_logits is not None
+        and _target_lp.is_deferred_shard(logits_output.next_token_logits)
+    ):
+        from sglang.srt.runtime_context import get_spec
+        from sglang.srt.speculative.eagle_utils import (
+            _can_use_sparse_uno_tree_target_sampling,
+        )
+
+        _sinfo = batch.sampling_info
+        _no_adjust = (
+            not batch.forward_mode.is_idle()
+            and not batch.return_logprob
+            and not batch.has_grammar
+            and _sinfo.step_penalties is None
+            and not _sinfo.has_custom_logit_processor
+            and _sinfo.logit_bias is None
+            and target_worker.model_runner.watermark is None
+            and not get_spec().speculative_use_rejection_sampling
+        )
+        if _no_adjust and _sinfo.is_all_greedy:
+            # 100% Bit-Exact CS-INT8 Target ArgMax (runs inside post-verify CUDA graph too!)
+            logits_output._sm89_deferred_target_lp = _target_lp
+        elif (
+            _no_adjust
+            and not _sinfo.is_all_greedy
+            and uno_target_max_top_k is not None
+            and _can_use_sparse_uno_tree_target_sampling(uno_target_max_top_k, _sinfo)
+        ):
+            _sparse_res = _target_lp.deferred_bf16_topk_lse_probs(
+                logits_output.next_token_logits,
+                sampling_info=_sinfo,
+                max_k=int(uno_target_max_top_k),
+                repeat_factor=int(verify_input.draft_token_num),
+            )
+            if _sparse_res is not None:
+                logits_output._sm89_deferred_sparse_topk = _sparse_res
+                _pvg = None
+            else:
+                logits_output.next_token_logits = _target_lp.finish_deferred_gather(
+                    logits_output.next_token_logits
+                )
+                _pvg = None
+        else:
+            logits_output.next_token_logits = _target_lp.finish_deferred_gather(
+                logits_output.next_token_logits
+            )
+            _pvg = None
+
     attn_verify_mask = target_worker.model_runner.attn_backend.verify_mask
     verify = TargetVerify.prepare(
         batch,
@@ -950,8 +1002,8 @@ def run_eagle_verify(
     # they skip the c128 cleanup below, so not for a KV pool that needs it.
     post = (
         None
-        if post_verify_graphs is None or clears_c128
-        else post_verify_graphs.run(
+        if _pvg is None or clears_c128
+        else _pvg.run(
             batch=batch,
             verify_input=verify_input,
             logits_output=logits_output,
@@ -998,7 +1050,7 @@ def run_eagle_verify(
         verify_input=verify_input,
         logits_output=logits_output,
         speculative_runtime_hooks=speculative_runtime_hooks,
-        post_verify_graphs=post_verify_graphs,
+        post_verify_graphs=_pvg,
         uno_target_max_top_k=uno_target_max_top_k,
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,

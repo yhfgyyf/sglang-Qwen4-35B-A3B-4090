@@ -42,7 +42,13 @@ def forward_kv_only(model, positions, batch, fused_hidden):
     backend = get_attn_backend()
     sparse = resolve_qsa_sparse_backend(backend)
     captures_selection = getattr(sparse, "should_capture_mtp_sparse_indices", None)
-    if captures_selection is not None and captures_selection(batch):
+    # In EAGLEWorkerV2 split prefill, kv_only=True runs on tokens [0..L-2] and is
+    # immediately followed by last_batch on token [L-1] which captures the seed indices.
+    if (
+        captures_selection is not None
+        and captures_selection(batch)
+        and not getattr(getattr(batch, "spec_info", None), "kv_only", False)
+    ):
         raise ValueError("KV-only cannot skip a persistent sparse-selection consumer")
     metadata = get_qsa_indexer_metadata(backend, layer.layer_id, batch)
     # In this TP-only layout the first stage only widens and reads HC streams.
@@ -61,6 +67,10 @@ def forward_kv_only(model, positions, batch, fused_hidden):
             _, k, v, _ = layer._prepare_qkv_gate(
                 positions=positions, hidden_states=hidden, forward_batch=batch
             )
+        if getattr(layer, "kv_fp4_quant", False):
+            from sglang.srt.models.qwen4_exp import _kv_fp4_round_trip
+            k = _kv_fp4_round_trip(k, layer.head_dim)
+            v = _kv_fp4_round_trip(v, layer.head_dim)
         layer.indexer._forward_impl(hidden, positions, batch, metadata, kv_only=True)
         sparse.kv_layers.layer(layer.layer_id).store(
             layer.attn, batch.out_cache_loc, k, v
