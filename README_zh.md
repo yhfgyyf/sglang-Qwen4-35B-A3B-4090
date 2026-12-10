@@ -11,7 +11,7 @@
 
 基于 [**SGLang**](https://github.com/sgl-project/sglang)（Qwen4 day-0 commit `b69214f35`）深度定制的单卡 **RTX 4090 48GB (`sm_89`)** 极限推理分支，原生支持 **`Qwen4-35B-A3B-NVFP4`** 与 **`Qwen4-35B-A3B-FP8`**（纯文本 + 原生 BF16 视觉多模态，**主模型权重 100% 原生无损 & Target Greedy `lm_head` 100% Bit-Exact**）：256 专家全驻留 GPU、**19 个零寄存器溢出定制 SM89 CUDA 扩展** + **`FI-SM89-Opt`** CuTe-DSL GDN 算子，**同时支持 DMTP 与 DFlash2 两种投机解码模式（自动识别切换）**：
 
-- **`v2.5.0` 重磅新增 — DMTP-FP8（`D-MTP` = 原生 QSA MTP + 并行 DFlash2，推荐）**：由主模型原生 MTP 精准预测首个候选 token `T1`，再交由并行 DFlash2 草稿模型续写整块，深度集成 **DMTP-1..7 SM89 极限算子优化**（Last-Token QSA MTP Graph、W4A8 IMMA + BF16 精排 Draft `lm_head`、稀疏 Target 校验、直读 `req_to_token` 的 GQA-8 Split-KV 注意力、Draft 融合 QKVG/SwiGLU）以及 **6 项 DMTP 显存架构修复**（Draft **L0–L3 SWA Ring + L4 Full KV 混合池**、消除 `2.00 GB` 空表与 `2.04 GB` MTP 瞬时权重峰值等，NVFP4 GPU KV 暴涨至 **`1.46M`**、FP8 暴涨至 **`345K` GPU / `1.38M` HiCache**）。在真实日常对话 / 代码 / 245K 超长多轮任务中，平均命中长度大幅提升 **+0.55 ~ +0.70**（NVFP4 日常解码提速 **2.27–2.77×**，FP8 `B=8` 并发提速 **+82%**），同时高命中峰值全面超越 `v2.4.0`（NVFP4 `B=32` **`11,100 tok/s`**，FP8 `B=10` **`4,535 tok/s`**）。
+- **`v2.5.0` 重磅新增 — DMTP-FP8（`D-MTP` = 原生 QSA MTP + 并行 DFlash2，推荐）**：由主模型原生 MTP 精准预测首个候选 token `T1`，再交由并行 DFlash2 草稿模型续写整块，深度集成 **DMTP-1..7 SM89 极限算子优化**（Last-Token QSA MTP Graph、W4A8 IMMA + BF16 精排 Draft `lm_head`、稀疏 Target 校验、直读 `req_to_token` 的 GQA-8 Split-KV 注意力、Draft 融合 QKVG/SwiGLU）以及 **6 项 DMTP 显存架构修复**（Draft **L0–L3 SWA Ring + L4 Full KV 混合池**、消除 `2.00 GB` 空表与 `2.04 GB` MTP 瞬时权重峰值等，NVFP4 GPU KV 暴涨至 **`1.46M`**、FP8 暴涨至 **`345K` GPU / `1.38M` HiCache**）。在真实日常对话 / 代码 / 245K 超长多轮任务中，平均命中长度提升 **+0.55 ~ +0.70（+17% ~ +25%）**，端到端日常解码净提速 **+9% ~ +18%**（单条最高 **+49%**，`B=8` 并发峰值 **+13% ~ +17%**），同时高命中峰值全面超越 `v2.4.0`（NVFP4 `B=32` **`11,100 tok/s`**，FP8 `B=10` **`4,535 tok/s`**）。
 - **100% 向后兼容 — DFlash2-FP8（`v2.4.0` / `v2.5.0`）**：完整保留旧版 `Qwen4-35B-A3B-Dflash2-FP8` 支持，且受益于 `v2.5.0` 底层算子升级，高命中峰值同步提升至 **`836.7 tok/s` (`B=1`) / `5,084.6 tok/s` (`B=10`) / `11,088.7 tok/s` (`B=32`)**，无需主模型 MTP 权重并享有最大纯显存 KV 容量（NVFP4 **`~2.14M`**）。
 
 ---
@@ -24,10 +24,10 @@
 
 | 真实日常场景（11 条生产 Prompt，`max_tokens=256`） | **FP8 — DFlash2 (`v2.4.0`)** | **FP8 — DMTP (`v2.5.0`)** | **NVFP4 — DFlash2 (`v2.4.0`)** | **NVFP4 — DMTP (`v2.5.0`)** | DMTP 提升 |
 |---|---:|---:|---:|---:|---:|
-| **日常单路贪婪 (`temp=0.0`，11 条均值)** | `al=2.87` / `235.8 tok/s` | **`al=3.35`** / **`257.3 tok/s`** | `al=2.80` / `128.8 tok/s` | **`al=3.38`** / **`311.6 tok/s`** | **+0.59 命中 / NVFP4 2.42×** |
-| **日常单路采样 (`temp=1.0`，11 条均值)** | `al=2.74` / `212.3 tok/s` | **`al=3.43`**（前 8 条 `3.56`）/ **`245.0 tok/s`** | `al=2.70` / `104.3 tok/s` | **`al=3.24`** / **`288.7 tok/s`** | **+0.55–0.69 命中 / NVFP4 2.77×** |
-| **超长多轮对话 (`232K–245K`，`temp=0`)** | `~255 tok/s` | **`250.8 – 274.6 tok/s`**（240K 缓存 **`87.7 ms`**） | `95.0 tok/s` | **`315.3 – 373.3 tok/s`**（`al=3.85–4.12`） | **NVFP4 3.3–3.9×** |
-| **日常多并发混合 (`B=8`，`temp=1.0`)** | 整批 `301.3`（`al=2.50`，峰 `645`） | 整批 **`549.1`**（`al=2.82`，峰 **`752.4`**） | 整批 `346.8`（`al=2.55`，峰 `948`） | 整批 **`785.5`**（`al=3.16`，峰 **`1,072.5`**） | **FP8 +82% / NVFP4 2.27×** |
+| **日常单路贪婪 (`temp=0.0`，11 条均值)** | `al=2.87` / `235.8 tok/s` | **`al=3.35`** / **`257.3 tok/s`** | `al=2.80` / `277.2 tok/s` | **`al=3.38`** / **`311.6 tok/s`** | **FP8 +9.1% / NVFP4 +12.4%**（命中 `+0.48–0.59`） |
+| **日常单路采样 (`temp=1.0`，11 条均值)** | `al=2.74` / `212.3 tok/s` | **`al=3.43`**（前 8 条 `3.56`）/ **`245.0 tok/s`** | `al=2.70` / `245.2 tok/s` | **`al=3.24`** / **`288.7 tok/s`** | **FP8 +15.4% / NVFP4 +17.7%**（命中 `+0.55–0.69`） |
+| **超长多轮对话 (`232K–245K`，`temp=0`)** | `~255 tok/s` | **`250.8 – 274.6 tok/s`**（240K 缓存 **`87.7 ms`**） | `310.6 – 341.4 tok/s`（`al=3.02–3.55`） | **`315.3 – 373.3 tok/s`**（`al=3.85–4.12`） | **均值 +6%（NVFP4 单条最高 +15.5%）** |
+| **日常多并发混合 (`B=8`，`temp=1.0`)** | 服均 `456.7` / 峰 `645.4`（`al=2.50`） | 整批 **`549.1`** / 服均 **`561.2`** / 峰 **`752.4`**（`al=2.82`） | 整批 `701.9` / 服均 `744.1` / 峰 `948.2`（`al=2.55`） | 整批 **`785.5`** / 服均 **`906.0`** / 峰 **`1,072.5`**（`al=3.16`） | **FP8 峰值 +16.6% / NVFP4 整批 +11.9%（服均 +21.8%）** |
 
 ### 2. 全量 `v2.4.0` 同款对比矩阵：显存容量、长文 Prefill、常规与高命中 Decode
 
@@ -67,7 +67,7 @@ sglang-qwen4-check-env
 |---|---|---|---|
 | **Qwen4-35B-A3B-NVFP4**（主模型，推荐） | [RadixArk/Qwen4-35B-A3B-NVFP4](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-NVFP4) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 显存 `24.6 GB`，支持 `B=32`，GPU KV 达 `1.46M`（DMTP）/ `2.14M`（DFlash2） |
 | **Qwen4-35B-A3B-FP8**（主模型） | [Qwen/Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | 显存 `37.7 GB`，支持 `B=10`，`345K–554K` GPU / `1.38M–2.22M` HiCache |
-| **Qwen4-35B-A3B-DMTP-FP8**（草稿，**推荐**） | [yhfgyyf/Qwen4-35B-A3B-DMTP-FP8](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-DMTP-FP8) | [yhfgyyf/Qwen4-35B-A3B-DMTP-FP8](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-DMTP-FP8) | `520 MB`，Per-Channel MSE FP8，真实日常任务命中率最高（提速 **2.3–2.8×**） |
+| **Qwen4-35B-A3B-DMTP-FP8**（草稿，**推荐**） | [yhfgyyf/Qwen4-35B-A3B-DMTP-FP8](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-DMTP-FP8) | [yhfgyyf/Qwen4-35B-A3B-DMTP-FP8](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-DMTP-FP8) | `520 MB`，Per-Channel MSE FP8，真实日常任务命中率最高（日常解码 **+9–18%**） |
 | **Qwen4-35B-A3B-dmtp**（原版 BF16 DMTP） | [piggyshen/Qwen4_35B_A3B_dmtp](https://modelscope.cn/models/piggyshen/Qwen4_35B_A3B_dmtp) | [Piggy12/Qwen4-35B-A3B-dmtp](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp) | `685 MB` 原版 BF16 DMTP 草稿 |
 | **Qwen4-35B-A3B-Dflash2-FP8**（旧版草稿） | [yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | [yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | `534 MB`，纯显存 KV 容量最大（NVFP4 `~2.14M`），不依赖主模型 MTP |
 
