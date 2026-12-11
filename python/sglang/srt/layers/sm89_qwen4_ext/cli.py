@@ -128,8 +128,9 @@ def main(argv: list[str] | None = None) -> int:
         prog="sglang-qwen4-4090",
         description=(
             "Launch Qwen4-35B-A3B (NVFP4 or FP8, auto-detected) on single RTX 4090 48GB "
-            "with 19 SM89 CUDA extensions, FI-SM89-Opt FlashInfer SM89 GDN, ReplaySSM v8 + Lazy Fold, "
-            "tri-mode speculative decoding (DMTP-FP8 / DFlash2-FP8 / zero-extra-VRAM Native MTP, auto-detected), "
+            "with 23 SM89 CUDA extensions (incl. lossless GPU Suffix + W=8 Tree Verify + Static W=1 Auto-Bypass), "
+            "FI-SM89-Opt FlashInfer SM89 GDN, ReplaySSM v8 + Lazy Fold, "
+            "tri-mode speculative decoding (DFlash2-FP8 / DMTP-FP8 / zero-extra-VRAM Native MTP, auto-detected), "
             "and native NVFP4 Radix Prefix Cache / Memory HiCache."
         ),
     )
@@ -173,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
         "--mem-fraction-static",
         type=float,
         default=None,
-        help="Static GPU memory fraction (default: 0.89 NVFP4-DMTP, 0.91 NVFP4-DFlash2, 0.93 FP8)",
+        help="Static GPU memory fraction (default: 0.89 NVFP4-DMTP/MTP, 0.91 NVFP4-DFlash2, 0.925 FP8-DFlash2, 0.93 FP8-DMTP/MTP)",
     )
     parser.add_argument("--chunked-prefill-size", type=int, default=8192)
     parser.add_argument(
@@ -218,7 +219,11 @@ def main(argv: list[str] | None = None) -> int:
     served_model_name = args.served_model_name or (
         "Qwen4-35B-A3B-NVFP4" if is_nvfp4 else "Qwen4-35B-A3B-FP8"
     )
-    default_mem_frac = (0.89 if (is_dmtp or is_mtp) else 0.91) if is_nvfp4 else 0.93
+    default_mem_frac = (
+        (0.89 if (is_dmtp or is_mtp) else 0.91)
+        if is_nvfp4
+        else (0.93 if (is_dmtp or is_mtp) else 0.925)
+    )
     mem_fraction_static = (
         args.mem_fraction_static
         if args.mem_fraction_static is not None
@@ -275,6 +280,16 @@ def main(argv: list[str] | None = None) -> int:
         # v2.6.0 S4-a: Enable W4 Group-32 + exact BF16 Top-64 rerank Draft lm_head for M<=192 (B=1..24 speedup; set =0 for +45K extra pure-VRAM KV)
         env.setdefault("SGLANG_DMTP_W4_LMHEAD", "1")
         env.setdefault("SGLANG_DMTP_DRAFT_W4_LM_HEAD", "1")
+        # v2.7.0 lossless speculative breakthroughs (100% KL=0):
+        # 1) Zero-Sync GPU Suffix Drafter (Mode 1A, min_match=6)
+        # 2) SM89 CUDA c=1 W=8 Confidence-Pruned Tree Verify (0 extra MoE BW, 0 extra KV)
+        # 3) Lightweight Static W=1 Zero-Sync Auto-Bypass (B>=8 low-accept prose speedup, 0 Coding/HH regression)
+        env.setdefault("SGLANG_QWEN4_SUFFIX_DRAFT", "1")
+        env.setdefault("SGLANG_QWEN4_SUFFIX_MIN_MATCH", "6")
+        env.setdefault("SGLANG_QWEN4_TREE_VERIFY", "1")
+        env.setdefault("SGLANG_QWEN4_TREE_BETA", "0.75")
+        env.setdefault("SGLANG_QWEN4_AUTO_BYPASS", "1")
+        env.setdefault("SGLANG_QWEN4_AUTO_BYPASS_MIN_BS", "8")
     if is_nvfp4:
         env.setdefault("SGLANG_QWEN4_SM89_MOE", "0")
         env.setdefault("SGLANG_QWEN4_SM89_MOE_V5", "0")

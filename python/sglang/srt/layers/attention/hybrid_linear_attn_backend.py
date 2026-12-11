@@ -805,9 +805,12 @@ class MambaAttnBackendBase(AttentionBackend):
                 self.cached_cuda_graph_decode_query_start_loc[: bs + 1]
             )
         elif forward_mode.is_target_verify():
-            self.query_start_loc_list[bs - 1].copy_(
-                self.cached_cuda_graph_verify_query_start_loc[: bs + 1]
+            _qsl_src = (
+                self.cached_cuda_graph_decode_query_start_loc
+                if (spec_info is not None and spec_info.draft_token_num == 1)
+                else self.cached_cuda_graph_verify_query_start_loc
             )
+            self.query_start_loc_list[bs - 1].copy_(_qsl_src[: bs + 1])
         else:
             raise ValueError(f"Invalid forward mode: {forward_mode=}")
         mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
@@ -1005,6 +1008,18 @@ class MambaAttnBackendBase(AttentionBackend):
                 self.query_start_loc_list[bs - 1].copy_(
                     ragged_verify_layout.qo_indptr_device
                 )
+            elif spec_info is not None and spec_info.draft_token_num == 1:
+                if num_padding == 0:
+                    self.query_start_loc_list[bs - 1].copy_(
+                        self.cached_cuda_graph_decode_query_start_loc[: bs + 1]
+                    )
+                else:
+                    self.query_start_loc_list[bs - 1][: bs - num_padding].copy_(
+                        self.cached_cuda_graph_decode_query_start_loc[: bs - num_padding]
+                    )
+                    self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
+                        bs - num_padding
+                    )
             elif num_padding == 0:
                 self.query_start_loc_list[bs - 1].copy_(
                     self.cached_cuda_graph_verify_query_start_loc[: bs + 1]

@@ -46,6 +46,10 @@ EXTENSION_SPECS: Dict[str, tuple[str, str, Optional[str]]] = {
     "replayssm": ("sm89_qwen4_replayssm", "sm89_qwen4_replayssm.cu", "SGLANG_QWEN4_SM89_REPLAYSSM_SO"),
     "fast_logits": ("sm89_qwen4_fast_logits", "sm89_qwen4_fast_logits.cu", "SGLANG_QWEN4_SM89_FAST_LOGITS_SO"),
     "dmtp_w4_lmhead": ("sm89_dmtp_w4_lmhead", "sm89_dmtp_w4_lmhead.cu", "SGLANG_DMTP_W4_LMHEAD_SO"),
+    "suffix_draft": ("sm89_suffix_draft", "sm89_suffix_draft.cu", "SGLANG_QWEN4_SUFFIX_SO"),
+    "tree_ops": ("sm89_tree_ops", "sm89_tree_ops.cu", "SGLANG_QWEN4_TREE_OPS_SO"),
+    "replayssm_tree": ("sm89_qwen4_replayssm_tree", "sm89_qwen4_replayssm_tree.cu", "SGLANG_QWEN4_REPLAYSSM_TREE_SO"),
+    "p7_tree": ("sm89_qwen4_p7_tree", "sm89_qwen4_p7_tree.cu", "SGLANG_QWEN4_P7_TREE_SO"),
 }
 
 _EXTRA_LDFLAGS: Dict[str, list[str]] = {

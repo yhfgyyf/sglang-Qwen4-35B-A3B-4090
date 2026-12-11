@@ -473,6 +473,25 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.ragged_verify_mode
             else None
         )
+        import os as _os
+
+        self._w1_bypass_min_bs = int(
+            _os.environ.get("SGLANG_QWEN4_AUTO_BYPASS_MIN_BS", "8")
+        )
+        self._w1_bypass_enabled = (
+            _os.environ.get("SGLANG_QWEN4_AUTO_BYPASS", "0") == "1"
+            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and not self.model_runner.is_draft_worker
+            and not self.ragged_verify_mode
+            and self.captured_req_width > 1
+            and self.model_runner.spec_algorithm.is_dflash_family()
+        )
+        self._w1_bypass_capture_bs = (
+            [b for b in self.capture_bs if b >= self._w1_bypass_min_bs]
+            if self._w1_bypass_enabled
+            else []
+        )
+        self._w1_bypass_capture_set = frozenset(self._w1_bypass_capture_bs)
         self._ragged_graph_size = 0
         # Per-tier capture layouts; their verify_lens / qo_indptr tensors are
         # baked into the captured graphs and refreshed in place each replay.
@@ -976,6 +995,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.uocr_graph_io.record_tail if self.uocr_graph_io is not None else None
         )
 
+    def _is_w1_bypass_batch(self, forward_batch: ForwardBatch) -> bool:
+        if not self._w1_bypass_enabled:
+            return False
+        spec_info = forward_batch.spec_info
+        return (
+            spec_info is not None
+            and int(getattr(spec_info, "draft_token_num", 0) or 0) == 1
+        )
+
+    @staticmethod
+    def _w1_bypass_attention_variant(base_variant: Optional[str]) -> str:
+        return "w1_bypass" if base_variant is None else f"{base_variant}_w1_bypass"
+
     def can_run_graph(self, forward_batch: ForwardBatch):
         if not megakernel_can_run_graph(self.model_runner.model, forward_batch):
             return False
@@ -991,12 +1023,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if self.ragged_verify_mode and forward_batch.forward_mode.is_target_verify():
             return False
 
+        is_w1_bypass = self._is_w1_bypass_batch(forward_batch)
+
         # Uniform-width replay invariant: the batch's actual per-request width
         # must match this runner's capture width; anything else falls back to
         # eager. (Unset widths pass: not every path fills the field yet.)
         spec_info = forward_batch.spec_info
         if (
-            spec_info is not None
+            not is_w1_bypass
+            and spec_info is not None
             and spec_info.num_tokens_per_req > 0
             and spec_info.num_tokens_per_req != self.captured_req_width
         ):
@@ -1011,24 +1046,39 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         else:
             cuda_graph_bs = forward_batch.batch_size
 
+        attn_var = (
+            self._resolve_attention_variant(forward_batch, cuda_graph_bs)
+            if self.disable_padding
+            else None
+        )
+        if is_w1_bypass:
+            attn_var = self._w1_bypass_attention_variant(attn_var)
+
         graph_key = self._with_logits_variant(
             self._make_graph_key(
                 cuda_graph_bs,
                 variant_label=self._resolve_lora_variant(forward_batch),
-                attention_variant=(
-                    self._resolve_attention_variant(forward_batch, cuda_graph_bs)
-                    if self.disable_padding
-                    else None
-                ),
+                attention_variant=attn_var,
             ),
             self._resolve_logits_variant(forward_batch),
         )
 
-        is_bs_supported = (
-            self.backend.can_run(forward_batch, graph_key)
-            if self.disable_padding
-            else cuda_graph_bs <= self.max_bs
-        )
+        if is_w1_bypass:
+            is_bs_supported = bool(self._w1_bypass_capture_bs) and (
+                self.backend.can_run(forward_batch, graph_key)
+                if self.disable_padding
+                else (
+                    self._w1_bypass_min_bs
+                    <= cuda_graph_bs
+                    <= self._w1_bypass_capture_bs[-1]
+                )
+            )
+        else:
+            is_bs_supported = (
+                self.backend.can_run(forward_batch, graph_key)
+                if self.disable_padding
+                else cuda_graph_bs <= self.max_bs
+            )
 
         if self.require_mlp_sync:
             is_bs_supported = (
@@ -1144,6 +1194,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self,
         size: int,
         num_tokens: Optional[int] = None,
+        req_width_override: Optional[int] = None,
     ):
         """Build the dummy decode ForwardBatch for capture at size (=bs),
         populate static input buffers, choose the active attn backend, and
@@ -1157,8 +1208,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         """
         bs = size
         buffers: DecodeInputBuffers = self.buffers
+        req_width = (
+            int(req_width_override)
+            if req_width_override is not None
+            else self.captured_req_width
+        )
         if num_tokens is None:
-            num_tokens = bs * self.captured_req_width
+            num_tokens = bs * req_width
 
         # Registry-owned FB-shared slots come through the registry (which
         # shares physical storage with self.buffers via source=...); the rest
@@ -1224,7 +1280,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         capture_ragged_verify_layout = self._capture_ragged_verify_layout(num_tokens)
         spec_info = self.get_spec_info(
-            num_tokens, ragged_verify_layout=capture_ragged_verify_layout
+            num_tokens,
+            ragged_verify_layout=capture_ragged_verify_layout,
+            draft_token_num_override=req_width_override,
         )
         self.capture_hidden_mode = get_required_capture_hidden_mode(
             self.capture_hidden_mode,
@@ -1458,6 +1516,48 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                     variant_label,
                                     attention_variant,
                                 )
+        if self._w1_bypass_capture_bs:
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "[QWEN4-BYPASS] Capturing static W=1 TARGET_VERIFY CUDA graphs for bs=%s",
+                    self._w1_bypass_capture_bs,
+                )
+            for bs in reversed(self._w1_bypass_capture_bs):
+                attention_variants = (
+                    self.attention_graph_variants.capture_labels
+                    if self._attention_varies_at(bs)
+                    else (None,)
+                )
+                for variant_label in lora_variants:
+                    with capture_lora_variant(variant_label):
+                        for attention_variant in attention_variants:
+                            _set_capture_attention_variant(attention_variant)
+                            w1_attn_var = self._w1_bypass_attention_variant(
+                                attention_variant
+                            )
+                            for logits_variant in self.logits_graph_variants:
+                                self._set_profile_trace_tag(
+                                    bs,
+                                    variant_label,
+                                    w1_attn_var,
+                                    logits_variant,
+                                )
+                                with (
+                                    capture_logits_variant(logits_variant),
+                                    self.backend.prepare_capture_forward(
+                                        self.model_runner.model,
+                                        enable_compile=bs in self.compile_bs,
+                                        num_tokens=bs,
+                                        tp_group=get_parallel().tp_group,
+                                    ) as forward,
+                                ):
+                                    self.capture_one_shape(
+                                        bs,
+                                        forward,
+                                        variant_label,
+                                        w1_attn_var,
+                                        req_width_override=1,
+                                    )
         _set_capture_attention_variant(None)
 
     def capture_one_shape(
@@ -1466,8 +1566,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         forward: Callable,
         variant_label: Optional[str] = None,
         attention_variant: Optional[str] = None,
+        req_width_override: Optional[int] = None,
     ):
-        num_tokens = size * self.captured_req_width
+        req_width = (
+            int(req_width_override)
+            if req_width_override is not None
+            else self.captured_req_width
+        )
+        num_tokens = size * req_width
         bs = self._ragged_capture_slots(num_tokens) if self.ragged_verify_mode else size
 
         # Sanity-check: --debug-cuda-graph requires breakable backend.
@@ -1477,7 +1583,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
 
         forward_batch, attn_backend, pp_proxy_tensors = self.capture_prepare(
-            bs, num_tokens=num_tokens
+            bs, num_tokens=num_tokens, req_width_override=req_width_override
         )
 
         # All setup hooks below read get_attn_backend() (TboForwardBatchPreparer,
@@ -1626,6 +1732,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             forward_batch.ragged_verify_layout if self.ragged_verify_mode else None
         )
         is_ragged = ragged_layout is not None
+        is_w1_bypass = (not is_ragged) and self._is_w1_bypass_batch(forward_batch)
+        req_width = 1 if is_w1_bypass else self.captured_req_width
 
         self.deepep_adapter.replay()
 
@@ -1633,7 +1741,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.dllm_input_preparation is not None:
                 slot = self.buffer_registry.get_slot("dllm_input_preparation_state")
                 source = forward_batch.dllm_input_preparation_state
-                padded_tokens = self.bs * self.captured_req_width
+                padded_tokens = self.bs * req_width
                 slot.buffer[: self.raw_num_token].copy_(source)
                 slot.reset_padding(self.raw_num_token, padded_tokens)
                 self.buffers.input_ids[self.raw_num_token : padded_tokens].zero_()
@@ -1643,7 +1751,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._ragged_graph_size
                 if is_ragged
                 else self._capture_graph_size(
-                    bs=self.bs, num_tokens=self.bs * self.captured_req_width
+                    bs=self.bs, num_tokens=self.bs * req_width
                 )
             )
             if is_ragged:
@@ -1683,6 +1791,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
             variant_label = self._resolve_lora_variant(forward_batch)
             attention_variant = self._resolve_attention_variant(forward_batch, self.bs)
+            if is_w1_bypass:
+                attention_variant = self._w1_bypass_attention_variant(attention_variant)
             self._replay_graph_key = self._with_logits_variant(
                 self._make_graph_key(graph_size_key, variant_label, attention_variant),
                 self._resolve_logits_variant(
@@ -1715,18 +1825,23 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             padded_num_tokens = graph_size_key
             self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
         else:
-            raw_num_token = raw_bs * self.captured_req_width
+            raw_num_token = raw_bs * req_width
+            bucket_list = (
+                self._w1_bypass_capture_bs if is_w1_bypass else self.capture_bs
+            )
             if self.require_mlp_tp_gather:
                 max_batch_size = self._max_dp_batch_size(forward_batch)
-                bs = self._pad_to_bucket(max_batch_size, self.capture_bs)
+                bs = self._pad_to_bucket(max_batch_size, bucket_list)
             else:
-                bs = self._pad_to_bucket(raw_bs, self.capture_bs)
-            padded_num_tokens = bs * self.captured_req_width
+                bs = self._pad_to_bucket(raw_bs, bucket_list)
+            padded_num_tokens = bs * req_width
             graph_size_key = self._capture_graph_size(
                 bs=bs, num_tokens=padded_num_tokens
             )
 
         attention_variant = self._resolve_attention_variant(forward_batch, bs)
+        if is_w1_bypass:
+            attention_variant = self._w1_bypass_attention_variant(attention_variant)
         glue_key = self._glue_key(
             bs, str(forward_batch.forward_mode), attention_variant
         )
@@ -2241,7 +2356,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         """Optional eager tail executed after graph replay and inside its timer."""
         return output
 
-    def get_spec_info(self, num_tokens: int, ragged_verify_layout=None):
+    def get_spec_info(
+        self,
+        num_tokens: int,
+        ragged_verify_layout=None,
+        draft_token_num_override: Optional[int] = None,
+    ):
         spec_info = None
         if (
             self.model_runner.spec_algorithm.is_eagle()
@@ -2292,7 +2412,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             spec_info = DFlashVerifyInput(
                 draft_token=None,
                 positions=None,
-                draft_token_num=self.captured_req_width,
+                draft_token_num=(
+                    int(draft_token_num_override)
+                    if draft_token_num_override is not None
+                    else self.captured_req_width
+                ),
                 custom_mask=(
                     None
                     if (self.model_runner.is_draft_worker or not build_custom_mask)

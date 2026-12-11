@@ -460,7 +460,17 @@ def _commit_ple_batch(batch: Optional[_PLEBatch], forward_batch: ForwardBatch) -
     context = batch.ngram_context
     context_len = context.shape[1] - batch.row_width
     if batch.mode.is_target_verify():
-        step_contexts = context.unfold(1, context_len, 1)[:, 1:]
+        from sglang.srt.layers.sm89_qwen4_p5_helpers import get_qwen4_tree_state
+
+        _ts_p1 = (
+            get_qwen4_tree_state()
+            if (context.shape == (1, 10) and context_len == 2 and batch.row_width == 8)
+            else None
+        )
+        if _ts_p1 is not None:
+            step_contexts = context[0, _ts_p1["ple_ngram_post"]].unsqueeze(0)
+        else:
+            step_contexts = context.unfold(1, context_len, 1)[:, 1:]
         valid_steps = batch.valid_tokens.reshape(
             batch.lengths.shape[0], batch.row_width
         )
@@ -946,9 +956,24 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             if batch.use_decode_fast_path:
                 contexts = batch.ngram_context
             else:
-                contexts = batch.ngram_context.unfold(1, self.ngram_size, 1)[
-                    batch.req_indices, batch.token_offsets
-                ]
+                from sglang.srt.layers.sm89_qwen4_p5_helpers import get_qwen4_tree_state
+
+                _ts_p2 = (
+                    get_qwen4_tree_state()
+                    if (
+                        batch.mode.is_target_verify()
+                        and batch.ngram_context.shape == (1, 10)
+                        and self.ngram_size == 3
+                        and batch.row_width == 8
+                    )
+                    else None
+                )
+                if _ts_p2 is not None:
+                    contexts = batch.ngram_context[0, _ts_p2["ple_ngram_idx"]]
+                else:
+                    contexts = batch.ngram_context.unfold(1, self.ngram_size, 1)[
+                        batch.req_indices, batch.token_offsets
+                    ]
             contexts = contexts.to(torch.long)
             pool.ple_window_cache = (batch, contexts, None)
         return self._hash_contexts(
@@ -1373,13 +1398,37 @@ class Qwen4ExpPLELayer(nn.Module):
                 self.short_conv_dilation,
             )
         else:
-            conv_output = F.conv1d(
-                conv_input,
-                self.conv1d.weight.to(dtype=x.dtype),
-                bias=None,
-                dilation=self.short_conv_dilation,
-                groups=self.conv_channels,
-            ).transpose(1, 2)
+            from sglang.srt.layers.sm89_qwen4_p5_helpers import get_qwen4_tree_state
+
+            _ts_p3 = (
+                get_qwen4_tree_state()
+                if (
+                    batch.mode.is_target_verify()
+                    and _bs_n == 1
+                    and batch.row_width == 8
+                    and self.short_conv_state_len == 3
+                    and self.short_conv_dilation == 1
+                )
+                else None
+            )
+            if _ts_p3 is not None:
+                _win_t = conv_input[0, :, _ts_p3["ple_conv_idx"]]
+                _w_t = self.conv1d.weight.squeeze(1)
+                conv_output = (
+                    (_win_t.float() * _w_t.float().unsqueeze(1))
+                    .sum(dim=-1)
+                    .to(dtype=x.dtype)
+                    .transpose(0, 1)
+                    .unsqueeze(0)
+                )
+            else:
+                conv_output = F.conv1d(
+                    conv_input,
+                    self.conv1d.weight.to(dtype=x.dtype),
+                    bias=None,
+                    dilation=self.short_conv_dilation,
+                    groups=self.conv_channels,
+                ).transpose(1, 2)
 
         if batch.mode.is_target_verify():
             intermediate_cache = short_conv.view.layer_intermediate_cache(
@@ -1387,13 +1436,35 @@ class Qwen4ExpPLELayer(nn.Module):
             )
             if intermediate_cache is not None:
                 if self.short_conv_state_len:
-                    intermediate_state = (
-                        conv_input.unfold(2, self.short_conv_state_len, 1)[
-                            :, :, 1 : batch.row_width + 1
-                        ]
-                        .permute(0, 2, 1, 3)
-                        .contiguous()
+                    from sglang.srt.layers.sm89_qwen4_p5_helpers import (
+                        get_qwen4_tree_state,
                     )
+
+                    _ts_p3b = (
+                        get_qwen4_tree_state()
+                        if (
+                            _bs_n == 1
+                            and batch.row_width == 8
+                            and self.short_conv_state_len == 3
+                            and self.short_conv_dilation == 1
+                        )
+                        else None
+                    )
+                    if _ts_p3b is not None:
+                        intermediate_state = (
+                            conv_input[0, :, _ts_p3b["ple_conv_post"]]
+                            .permute(1, 0, 2)
+                            .unsqueeze(0)
+                            .contiguous()
+                        )
+                    else:
+                        intermediate_state = (
+                            conv_input.unfold(2, self.short_conv_state_len, 1)[
+                                :, :, 1 : batch.row_width + 1
+                            ]
+                            .permute(0, 2, 1, 3)
+                            .contiguous()
+                        )
                 else:
                     intermediate_state = x.new_empty(
                         (

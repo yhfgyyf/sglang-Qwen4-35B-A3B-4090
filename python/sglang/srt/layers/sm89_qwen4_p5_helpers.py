@@ -29,6 +29,10 @@ _TC_EXT_PATHS = {
     "p2_tc": ("sm89_qwen4_fp8_p2_tc", "/home/tc/qwen4_fp8_opt_20261206/build_p2_tc/sm89_qwen4_fp8_p2_tc.so"),
     "replayssm": ("sm89_qwen4_replayssm", "/home/tc/qwen4_fp8_opt_20261206/build_replayssm/sm89_qwen4_replayssm.so"),
     "fast_logits": ("sm89_qwen4_fast_logits", "/home/tc/qwen4_opt_20261204/sm89_qwen4_ext/build_fast_logits/sm89_qwen4_fast_logits.so"),
+    "suffix_draft": ("sm89_suffix_draft", "/home/tc/qwen4_v27_tensorfold_eval_20261211/ext_suffix/sm89_suffix_draft.so"),
+    "tree_ops": ("sm89_tree_ops", "/home/tc/qwen4_v27_tensorfold_eval_20261211/ext_tree/sm89_tree_ops.so"),
+    "replayssm_tree": ("sm89_qwen4_replayssm_tree", "/home/tc/qwen4_v27_tensorfold_eval_20261211/ext_tree/sm89_qwen4_replayssm_tree.so"),
+    "p7_tree": ("sm89_qwen4_p7_tree", "/home/tc/qwen4_v27_tensorfold_eval_20261211/ext_tree/sm89_qwen4_p7_tree.so"),
 }
 _TC_EXT_CACHE: dict[str, object] = {}
 
@@ -514,3 +518,66 @@ def sm89_bf16_topk_lse_probs(
 
 # Opt-2C pending [shared_out, shared_gate_w, consumed_flag] for FP8 MoE prefill
 _SM89_PENDING_SHARED_ADD = None
+
+
+# ============================================================================
+# v2.7.0: SM89 CUDA Suffix Drafter + c=1 W=8 Confidence-Pruned Tree Verify
+# ============================================================================
+_QWEN4_TREE_STATE = None
+
+
+def get_suffix_draft_ext():
+    return load_sm89_ext("suffix_draft")
+
+
+def get_tree_ops_ext():
+    return load_sm89_ext("tree_ops")
+
+
+def get_replayssm_tree_ext():
+    return load_sm89_ext("replayssm_tree")
+
+
+def get_p7_tree_ext():
+    return load_sm89_ext("p7_tree")
+
+
+def init_qwen4_tree_state(device):
+    global _QWEN4_TREE_STATE
+    if os.environ.get("SGLANG_QWEN4_TREE_VERIFY", "0") != "1":
+        return None
+    if _QWEN4_TREE_STATE is not None:
+        return _QWEN4_TREE_STATE
+    if (
+        get_tree_ops_ext() is None
+        or get_replayssm_tree_ext() is None
+        or get_p7_tree_ext() is None
+    ):
+        return None
+    # Initialize to exact W=8 linear chain (safe for CUDA graph capture & non-tree fallback)
+    par = [-1, 0, 1, 2, 3, 4, 5, 6]
+    dep = [0, 1, 2, 3, 4, 5, 6, 7]
+    am = [(1 << (s + 1)) - 1 for s in range(8)]
+    pni = [[s, s + 1, s + 2] for s in range(8)]
+    pnp = [[s + 1, s + 2] for s in range(8)]
+    pci = [[s, s + 1, s + 2, s + 3] for s in range(8)]
+    pcp = [[s + 1, s + 2, s + 3] for s in range(8)]
+    _QWEN4_TREE_STATE = {
+        "active": torch.zeros(1, dtype=torch.int32, device=device),
+        "parent": torch.tensor(par, dtype=torch.int32, device=device),
+        "depth": torch.tensor(dep, dtype=torch.int32, device=device),
+        "anc_mask": torch.tensor(am, dtype=torch.int32, device=device),
+        "ple_ngram_idx": torch.tensor(pni, dtype=torch.int64, device=device),
+        "ple_ngram_post": torch.tensor(pnp, dtype=torch.int64, device=device),
+        "ple_conv_idx": torch.tensor(pci, dtype=torch.int64, device=device),
+        "ple_conv_post": torch.tensor(pcp, dtype=torch.int64, device=device),
+        "verify_positions": torch.arange(8, dtype=torch.int64, device=device),
+        "win_path": torch.arange(8, dtype=torch.int64, device=device),
+        "qsa_group_locs": torch.zeros((2, 4), dtype=torch.int32, device=device),
+        "qsa_write_locs": torch.zeros(2, dtype=torch.int32, device=device),
+    }
+    return _QWEN4_TREE_STATE
+
+
+def get_qwen4_tree_state():
+    return _QWEN4_TREE_STATE

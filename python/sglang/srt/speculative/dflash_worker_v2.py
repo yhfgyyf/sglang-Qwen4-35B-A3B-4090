@@ -381,6 +381,13 @@ class _SelectorDraftSampler:
                 (max_bs, gamma), dtype=torch.float32, device=device
             )
             self.confidence_out = torch.empty_like(self.feature_out)
+        self.scores_out = (
+            torch.empty(
+                (max_bs, gamma, top_k, top_k), dtype=torch.float32, device=device
+            )
+            if os.environ.get("SGLANG_QWEN4_TREE_VERIFY", "0") == "1"
+            else None
+        )
 
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
         """Host-side refresh of the static sampling params; must run before the draft
@@ -416,6 +423,8 @@ class _SelectorDraftSampler:
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs].copy_(candidate_ids)
         self.q_out[:bs].copy_(q_rows)
+        if self.scores_out is not None:
+            self.scores_out[:bs].copy_(scores.float())
         if self.acceptance_estimator is not None:
             _walked_confidence(
                 self.acceptance_estimator,
@@ -801,6 +810,596 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._aux_overlap:
             logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
         self._init_verify_planner()
+        self._init_qwen4_suffix_drafter()
+        self._init_qwen4_tree_verify()
+        self._init_qwen4_auto_bypass()
+
+    def _init_qwen4_suffix_drafter(self) -> None:
+        self._suffix_mode = int(os.environ.get("SGLANG_QWEN4_SUFFIX_DRAFT", "0"))
+        self._suffix_min_match = int(os.environ.get("SGLANG_QWEN4_SUFFIX_MIN_MATCH", "6"))
+        self._suffix_skip_min = int(os.environ.get("SGLANG_QWEN4_SUFFIX_SKIP_MIN", "8"))
+        self._suffix_mod = None
+        self._suffix_hist_buf = None
+        self._suffix_best_keys = None
+        self._suffix_stats = None
+        self._suffix_seen_rids = {}
+        self._suffix_total_steps = 0
+        if self._suffix_mode <= 0:
+            return
+        from sglang.srt.layers.sm89_qwen4_p5_helpers import get_suffix_draft_ext
+
+        mod = get_suffix_draft_ext()
+        if mod is None:
+            logger.warning("[QWEN4-SUFFIX] sm89_suffix_draft extension unavailable; disabling.")
+            self._suffix_mode = 0
+            return
+        self._suffix_mod = mod
+        logger.info(
+            "[QWEN4-SUFFIX] Enabled mode=%d min_match=%d (zero-sync GPU suffix drafter)",
+            self._suffix_mode,
+            self._suffix_min_match,
+        )
+
+    def _ensure_suffix_buffers(self, bs: int) -> None:
+        if self._suffix_hist_buf is None:
+            pool_sz = int(self.model_runner.req_to_token_pool.size) + 2
+            self._suffix_hist_buf = torch.zeros(
+                (pool_sz, 65536), dtype=torch.int32, device=self.device
+            )
+            self._suffix_stats = torch.zeros((4,), dtype=torch.int64, device=self.device)
+            logger.info(
+                "[QWEN4-SUFFIX] Allocated GPU token history ring (%d slots x 65536 int32 = %.2f MB)",
+                pool_sz,
+                pool_sz * 65536 * 4 / (1024 * 1024),
+            )
+        if self._suffix_best_keys is None or self._suffix_best_keys.numel() < bs:
+            self._suffix_best_keys = torch.zeros(
+                (max(bs, 32),), dtype=torch.int64, device=self.device
+            )
+
+    def _suffix_record_extend(
+        self, batch: ScheduleBatch, ctx_lens: torch.Tensor, draft_seq_lens: torch.Tensor
+    ) -> None:
+        if self._suffix_mode <= 0 or self._suffix_mod is None:
+            return
+        bs = len(batch.reqs)
+        if bs <= 0:
+            return
+        self._ensure_suffix_buffers(bs)
+        for i, req in enumerate(batch.reqs):
+            slot = int(req.kv.req_pool_idx)
+            if self._suffix_seen_rids.get(slot) != req.rid:
+                self._suffix_seen_rids[slot] = req.rid
+                plen = int(batch.prefix_lens[i])
+                if plen > 0 and getattr(req, "origin_input_ids", None):
+                    orig = req.origin_input_ids
+                    use_len = min(plen, len(orig))
+                    copy_len = min(use_len, 65536)
+                    if copy_len > 0:
+                        start_pos = use_len - copy_len
+                        # Guard 64-bit multimodal hash pseudo-tokens against int32 overflow.
+                        tok_i64 = async_h2d(
+                            orig[start_pos:use_len], dtype=torch.int64, device=self.device
+                        )
+                        tok_t = torch.where(
+                            (tok_i64 >= 0) & (tok_i64 < 248320),
+                            tok_i64,
+                            tok_i64.new_full((), -1),
+                        ).to(torch.int32)
+                        self._suffix_mod.suffix_copy_prefix(
+                            self._suffix_hist_buf, slot, start_pos, tok_t
+                        )
+        starts = []
+        acc = 0
+        for el in batch.extend_lens:
+            starts.append(acc)
+            acc += int(el)
+        starts_gpu = async_h2d(starts, dtype=torch.int32, device=self.device)
+        in_ids = (
+            batch.input_ids
+            if batch.input_ids.dtype == torch.int64
+            else batch.input_ids.to(torch.int64)
+        )
+        self._suffix_mod.suffix_append_extend(
+            self._suffix_hist_buf,
+            batch.req_pool_indices.to(torch.int32),
+            draft_seq_lens.to(torch.int32),
+            ctx_lens.to(torch.int32),
+            starts_gpu,
+            in_ids,
+        )
+
+    def _init_qwen4_tree_verify(self) -> None:
+        from sglang.srt.layers.sm89_qwen4_p5_helpers import (
+            get_tree_ops_ext,
+            init_qwen4_tree_state,
+        )
+
+        self._tree_enabled = os.environ.get("SGLANG_QWEN4_TREE_VERIFY", "0") == "1"
+        self._tree_beta = float(os.environ.get("SGLANG_QWEN4_TREE_BETA", "0.75"))
+        self._tree_ctl_path = os.environ.get("SGLANG_QWEN4_TREE_CTL", "")
+        self._tree_ctl_mtime = -1.0
+        self._tree_state = init_qwen4_tree_state(self.device) if self._tree_enabled else None
+        self._tree_ops = get_tree_ops_ext() if self._tree_state is not None else None
+        self._tree_qsa_layers = None
+        if self._tree_state is not None:
+            logger.info(
+                "[QWEN4-TREE] SM89 CUDA c=1 W=8 Tree Verify initialized (beta=%.2f, zero extra MoE bandwidth)",
+                self._tree_beta,
+            )
+
+    def _refresh_tree_ctl(self) -> None:
+        p = self._tree_ctl_path
+        if not p:
+            return
+        try:
+            mt = os.path.getmtime(p)
+            if mt != self._tree_ctl_mtime:
+                self._tree_ctl_mtime = mt
+                parts = open(p).read().strip().split()
+                if len(parts) >= 1:
+                    self._tree_enabled = parts[0] not in ("0", "off", "false")
+                if len(parts) >= 2:
+                    self._tree_beta = float(parts[1])
+                logger.info(
+                    "[QWEN4-TREE] Ctl updated: enabled=%s beta=%.2f",
+                    self._tree_enabled,
+                    self._tree_beta,
+                )
+        except Exception:
+            pass
+
+    def _get_tree_qsa_layers(self):
+        if self._tree_qsa_layers is not None:
+            return self._tree_qsa_layers
+        from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
+
+        layers = []
+        model = self.target_worker.model_runner.model
+        for m in model.modules():
+            if isinstance(m, QSAIndexer):
+                layers.append((int(m.layer_id), m))
+        layers.sort(key=lambda x: x[0])
+        self._tree_qsa_layers = layers
+        return layers
+
+    def _compact_qwen4_tree_states(
+        self,
+        *,
+        batch: ScheduleBatch,
+        prefix_lens: torch.Tensor,
+        commit_lens: torch.Tensor,
+        verify_out_cache_loc: torch.Tensor,
+    ) -> None:
+        ts = self._tree_state
+        ops = self._tree_ops
+        if ts is None or ops is None:
+            return
+        win_path = ts["win_path"]
+        active = ts["active"]
+        attn = self.model_runner.attn_backend
+        req_idx = batch.req_pool_indices[:1]
+
+        if self._need_mamba_verify_commit and hasattr(attn, "linear_attn_backend"):
+            from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+                NGRAM_PART,
+                SHORT_CONV_PART,
+                pp_spec_stable_rows_enabled,
+            )
+
+            state_slots = attn.forward_state_slots(1, None)
+            mamba_pool = attn.linear_attn_backend.state_pool
+            mamba_caches = mamba_pool.get_speculative_mamba2_params_all_layers()
+            inter_idx = req_idx if pp_spec_stable_rows_enabled() else None
+            if (
+                getattr(mamba_pool, "replayssm_cache_base", None) is not None
+                and state_slots.ring is not None
+            ):
+                inter_conv = (
+                    mamba_caches.intermediate_conv_window[0]
+                    if mamba_caches.intermediate_conv_window
+                    else None
+                )
+                ops.tree_compact_replayssm_and_conv(
+                    active,
+                    commit_lens,
+                    win_path,
+                    state_slots.ring[:1],
+                    mamba_pool.replayssm_spec_write_pos,
+                    mamba_pool.replayssm_cache_base,
+                    mamba_caches.replayssm_d,
+                    mamba_caches.replayssm_k,
+                    mamba_caches.replayssm_g,
+                    mamba_caches.replayssm_rawv,
+                    mamba_caches.replayssm_rawk,
+                    mamba_caches.replayssm_beta,
+                    inter_conv,
+                    inter_idx,
+                )
+            router = self.model_runner.token_to_kv_pool.layer_router
+            _dst_slot = req_idx[0] if pp_spec_stable_rows_enabled() else 0
+            sc_pool = router.part_view(SHORT_CONV_PART)
+            if sc_pool is not None and sc_pool.intermediate_conv_state is not None:
+                _ic = sc_pool.intermediate_conv_state[:, _dst_slot]
+                sc_pool.intermediate_conv_state[:, _dst_slot] = _ic.index_select(1, win_path)
+            ng_pool = router.part_view(NGRAM_PART)
+            if ng_pool is not None and ng_pool.intermediate_context is not None:
+                ng_pool.intermediate_context[_dst_slot] = ng_pool.intermediate_context[
+                    _dst_slot
+                ].index_select(0, win_path)
+
+        full_attn = getattr(attn, "full_attn_backend", attn)
+        pool = self.model_runner.token_to_kv_pool
+        if hasattr(full_attn, "_fp4_kv") and hasattr(pool, "qsa_ring_size"):
+            ring_size = int(pool.qsa_ring_size)
+            compress_ratio = int(pool.qsa_compress_ratio)
+            qsa_layers = self._get_tree_qsa_layers()
+            for idx_i, (lay_id, indexer) in enumerate(qsa_layers):
+                fp4 = full_attn._fp4_kv(lay_id)
+                if fp4 is None:
+                    continue
+                kc, vc, (ks, vs) = fp4
+                ring_k = pool.get_qsa_key_state_buffer(lay_id)
+                ring_rope = pool.qsa_rope_position_buffer if idx_i == 0 else None
+                ops.tree_compact_qsa_layer(
+                    active,
+                    commit_lens,
+                    win_path,
+                    verify_out_cache_loc,
+                    prefix_lens,
+                    req_idx,
+                    kc,
+                    vc,
+                    ks,
+                    vs,
+                    ring_k,
+                    ring_rope,
+                    ring_size,
+                )
+            ops.tree_build_qsa_compress_plan(
+                active,
+                commit_lens,
+                verify_out_cache_loc,
+                prefix_lens,
+                req_idx,
+                ts["qsa_group_locs"],
+                ts["qsa_write_locs"],
+                compress_ratio,
+                ring_size,
+            )
+            for _lay_id, indexer in qsa_layers:
+                indexer._fused_compress_store(
+                    pool, ts["qsa_group_locs"], ts["qsa_write_locs"]
+                )
+
+    def _init_qwen4_auto_bypass(self) -> None:
+        self._auto_bypass_enabled = (
+            os.environ.get("SGLANG_QWEN4_AUTO_BYPASS", "0") == "1"
+            and read_ragged_verify_mode() is not RaggedVerifyMode.COMPACT
+            and is_cuda()
+            and not get_parallel().attn_dp_enabled
+        )
+        self._auto_bypass_min_bs = int(
+            os.environ.get("SGLANG_QWEN4_AUTO_BYPASS_MIN_BS", "8")
+        )
+        self._auto_bypass_window = int(
+            os.environ.get("SGLANG_QWEN4_AUTO_BYPASS_WINDOW", "14")
+        )
+        self._auto_bypass_thresh_low = float(
+            os.environ.get("SGLANG_QWEN4_AUTO_BYPASS_THRESH_LOW", "1.62")
+        )
+        self._auto_bypass_thresh_high = float(
+            os.environ.get("SGLANG_QWEN4_AUTO_BYPASS_THRESH_HIGH", "1.72")
+        )
+        self._bypass_remaining = 0
+        self._bypass_bs = 0
+        self._bypass_rids = None
+        self._bypass_al_ema = None
+        self._bypass_low_streak = 0
+        self._bypass_total_steps = 0
+        self._bypass_al_slot = 0
+        self._bypass_pending_bs = [0, 0]
+        self._bypass_al_pin = None
+        self._bypass_al_events = None
+        if self._auto_bypass_enabled:
+            self._bypass_al_pin = [
+                torch.zeros((1,), dtype=torch.int64, pin_memory=True) for _ in range(2)
+            ]
+            self._bypass_al_events = [torch.cuda.Event(), torch.cuda.Event()]
+            logger.info(
+                "[QWEN4-BYPASS] Static W=1 Zero-Sync Auto-Bypass enabled (min_bs=%d window=%d thresh=%.2f/%.2f)",
+                self._auto_bypass_min_bs,
+                self._auto_bypass_window,
+                self._auto_bypass_thresh_low,
+                self._auto_bypass_thresh_high,
+            )
+
+    def _reset_bypass_state(self) -> None:
+        self._bypass_remaining = 0
+        self._bypass_low_streak = 0
+        self._bypass_al_ema = None
+        self._bypass_rids = None
+        self._bypass_pending_bs = [0, 0]
+
+    def _poll_bypass_al(self) -> None:
+        if not self._auto_bypass_enabled or self._bypass_al_pin is None:
+            return
+        for s in (0, 1):
+            pbs = self._bypass_pending_bs[s]
+            if pbs <= 0:
+                continue
+            if not self._bypass_al_events[s].query():
+                continue
+            self._bypass_pending_bs[s] = 0
+            cur_al = float(self._bypass_al_pin[s].item()) / float(pbs) + 1.0
+            if self._bypass_al_ema is None or pbs != self._bypass_bs:
+                self._bypass_al_ema = cur_al
+                self._bypass_bs = pbs
+                self._bypass_low_streak = 0
+            else:
+                self._bypass_al_ema = 0.5 * self._bypass_al_ema + 0.5 * cur_al
+            thresh = (
+                self._auto_bypass_thresh_high
+                if pbs >= 20
+                else self._auto_bypass_thresh_low
+            )
+            if self._bypass_al_ema < thresh:
+                self._bypass_low_streak += 1
+                if self._bypass_low_streak >= 2:
+                    self._bypass_remaining = self._auto_bypass_window
+                    self._bypass_low_streak = 0
+                    if self._bypass_total_steps == 0 or (
+                        self._bypass_total_steps % (self._auto_bypass_window * 4) == 0
+                    ):
+                        logger.info(
+                            "[QWEN4-BYPASS] Triggered static W=1 bypass at B=%d (al_ema=%.2f < %.2f, total_steps=%d)",
+                            pbs,
+                            self._bypass_al_ema,
+                            thresh,
+                            self._bypass_total_steps,
+                        )
+            else:
+                self._bypass_low_streak = 0
+
+    def _record_bypass_al_async(self, accept_len: torch.Tensor, bs: int) -> None:
+        if not self._auto_bypass_enabled or self._bypass_al_pin is None:
+            return
+        s = self._bypass_al_slot
+        self._bypass_al_slot = 1 - s
+        # Zero-sync async 8-byte D2H scalar copy + event marker (polled non-blocking next step).
+        self._bypass_al_pin[s].copy_(
+            accept_len.sum(dtype=torch.int64).unsqueeze(0), non_blocking=True
+        )
+        self._bypass_al_events[s].record()
+        self._bypass_pending_bs[s] = bs
+
+    def _should_run_w1_bypass(
+        self, *, batch: ScheduleBatch, bs: int, dmtp
+    ) -> bool:
+        if (
+            not self._auto_bypass_enabled
+            or dmtp is not None
+            or bs < self._auto_bypass_min_bs
+            or batch.has_grammar
+            or batch.return_logprob
+            or batch.hisparse_coordinator is not None
+            or self.use_compact_draft_cache
+        ):
+            return False
+        cur_rids = tuple(r.rid for r in batch.reqs)
+        if cur_rids != self._bypass_rids:
+            self._reset_bypass_state()
+            self._bypass_rids = cur_rids
+            return False
+        self._poll_bypass_al()
+        if self._bypass_remaining > 0 and bs == self._bypass_bs:
+            self._bypass_remaining -= 1
+            self._bypass_total_steps += 1
+            return True
+        return False
+
+    def _forward_w1_bypass_step(
+        self,
+        *,
+        batch: ScheduleBatch,
+        draft_input: DFlashDraftInputV2,
+        block_ids: torch.Tensor,
+        positions_2d: torch.Tensor,
+        verify_out_cache_loc_2d: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        bs: int,
+        on_publish=None,
+        grammar_barrier=None,
+    ) -> GenerationBatchResult:
+        # Static W=1 TARGET_VERIFY fast path: skips Draft forward completely, runs
+        # captured W=1 static target graph (bs tokens total, 0 scatter/gather),
+        # preserves 100% exact target distribution + ReplaySSM/PLE/QSA/DraftKV/Suffix parity.
+        self._join_aux()
+        verify_input_ids = block_ids[:, 0].contiguous()
+        w1_positions = positions_2d[:, 0].contiguous()
+        w1_cache_loc = verify_out_cache_loc_2d[:, 0].contiguous()
+
+        iteration_ids = self.target_worker.model_runner.runner_ids.plan(
+            req_pool_indices=batch.req_pool_indices,
+            seq_lens=prefix_lens,
+            seq_lens_cpu=(
+                batch.seq_lens_cpu
+                if batch.seq_lens_cpu is not None
+                else draft_input.nxt_kv_lens_cpu
+            ),
+            write_virtual=w1_cache_loc,
+            read_extent=1,
+        )
+        ring_block_locs = None
+        if self.draft_kv_ring is not None:
+            ring_block_locs = self.draft_kv_ring.block_locs(
+                batch.req_pool_indices, w1_positions, 1
+            )
+
+        verify_input = DFlashVerifyInput(
+            draft_token=verify_input_ids,
+            positions=w1_positions,
+            draft_token_num=1,
+            custom_mask=None,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+            iteration_ids=iteration_ids,
+        )
+        batch.out_cache_loc = w1_cache_loc
+        sampling_info = batch.sampling_info
+        seq_lens_pre_verify = (
+            batch.seq_lens.clone() if self._need_mamba_verify_commit else None
+        )
+        seq_lens_cpu_backup = batch.seq_lens_cpu
+        seq_lens_sum_backup = batch.seq_lens_sum
+        if seq_lens_cpu_backup is not None:
+            verify_host_seq_lens = seq_lens_cpu_backup + 1
+            batch.seq_lens_cpu = verify_host_seq_lens
+            batch.seq_lens_sum = int(verify_host_seq_lens.sum())
+        elif draft_input.nxt_kv_lens_cpu is not None:
+            batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
+            batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
+
+        verify_forward_batch, _ = verify_input.prepare_for_verify(
+            batch,
+            self.target_worker,
+            defer_metadata_init=False,
+        )
+        batch.seq_lens_cpu = seq_lens_cpu_backup
+        batch.seq_lens_sum = seq_lens_sum_backup
+        verify_forward_batch.mark_forward_metadata_ready()
+        target_out = self.target_worker.forward_batch_generation(
+            batch=None,
+            forward_batch=verify_forward_batch,
+            is_verify=True,
+        )
+        logits_output = target_out.logits_output
+        can_run_cuda_graph = target_out.can_run_cuda_graph
+        target_predict = None
+        target_lp = self._target_logits_processor
+        if target_lp is not None and target_lp.is_deferred_shard(
+            logits_output.next_token_logits
+        ):
+            if self._can_skip_verify_logits(batch, sampling_info):
+                target_predict = target_lp.deferred_argmax(
+                    logits_output.next_token_logits
+                )
+                logits_output.next_token_logits = None
+            else:
+                logits_output.next_token_logits = target_lp.finish_deferred_gather(
+                    logits_output.next_token_logits
+                )
+
+        verify = TargetVerify.prepare(
+            batch,
+            logits_output=logits_output,
+            grammar_tree=None,
+            grammar_barrier=grammar_barrier,
+            watermark_engine=None,
+            watermark_full_mask=False,
+        )
+        if target_predict is not None:
+            bonus_w1 = target_predict.view(bs)
+        else:
+            if sampling_info is not None:
+                adjust_verify_logits(
+                    logits_output.next_token_logits,
+                    sampling_info=sampling_info,
+                    grammar_mask=verify.grammar_mask,
+                    draft_tokens=verify_input_ids.unsqueeze(1),
+                    has_custom_logit_processor=sampling_info.has_custom_logit_processor,
+                )
+            if sampling_info is None or _is_all_greedy(sampling_info):
+                bonus_w1 = torch.argmax(logits_output.next_token_logits, dim=-1)
+            else:
+                bonus_w1 = self.target_worker.model_runner.sampler(
+                    logits_output,
+                    sampling_info,
+                    False,
+                    [],
+                    [],
+                    w1_positions,
+                )
+
+        accept_len, commit_lens, bonus, out_tokens, new_seq_lens = (
+            self._next_accept_bonus_buffers(bs)
+        )
+        accept_len.zero_()
+        commit_lens.fill_(1)
+        bonus.copy_(bonus_w1)
+        out_tokens.zero_()
+        out_tokens[:, 0].copy_(bonus_w1)
+        torch.add(prefix_lens, 1, out=new_seq_lens)
+
+        verify.commit(
+            batch,
+            logits_output=logits_output,
+            accept=VerifyAccept(tokens=out_tokens, accept_lens=commit_lens),
+        )
+        if self._need_mamba_verify_commit:
+            assert seq_lens_pre_verify is not None
+            self._update_target_mamba_state_after_verify(
+                batch=batch,
+                seq_lens_pre_verify=seq_lens_pre_verify,
+                seq_lens_post_verify=new_seq_lens,
+                commit_lens=commit_lens,
+            )
+        if (
+            self._suffix_mode > 0
+            and self._suffix_mod is not None
+            and self._suffix_hist_buf is not None
+        ):
+            self._suffix_mod.suffix_commit_decode(
+                self._suffix_hist_buf,
+                batch.req_pool_indices.to(torch.int32),
+                prefix_lens,
+                out_tokens,
+                commit_lens,
+            )
+        if on_publish is not None:
+            on_publish(new_seq_lens)
+
+        hidden = logits_output.hidden_states
+        if hidden is None:
+            raise RuntimeError("DFLASH W=1 bypass requires target hidden states, got None.")
+        if ring_block_locs is not None and self._draft_ring_hybrid:
+            cache_loc = self._draft_write_ids(iteration_ids)
+            decode_swa_loc = ring_block_locs
+        elif ring_block_locs is not None:
+            cache_loc = ring_block_locs
+            decode_swa_loc = None
+        else:
+            cache_loc = self._draft_write_ids(iteration_ids)
+            decode_swa_loc = self._draft_write_ids(
+                iteration_ids, IdSpaceKind.SLIDING_WINDOW
+            )
+        self._append_target_hidden_to_draft_kv_by_loc(
+            target_hidden=hidden.reshape(bs, -1),
+            cache_loc=cache_loc,
+            cache_loc_2d=cache_loc.view(bs, 1),
+            positions=w1_positions,
+            commit_lens=commit_lens,
+            swa_cache_loc=decode_swa_loc,
+        )
+        logits_output.hidden_states = None
+        next_draft_input = self._make_next_draft_input_decode(
+            bonus_tokens=bonus,
+            new_seq_lens=new_seq_lens,
+        )
+        return GenerationBatchResult(
+            logits_output=logits_output,
+            next_token_ids=out_tokens.reshape(-1),
+            accept_lens=commit_lens,
+            can_run_cuda_graph=can_run_cuda_graph,
+            next_draft_input=next_draft_input,
+            side_stream_done=self._aux_done if self._aux_pending else None,
+            speculative_num_draft_tokens=int(self.block_size),
+            new_seq_lens=new_seq_lens,
+            block_accept_lens=None,
+            cap_lens=None,
+            routed_experts_output=target_out.routed_experts_output,
+            indexer_topk_output=target_out.indexer_topk_output,
+            kv_weight_version_record=target_out.kv_weight_version_record,
+        )
 
     def _init_verify_planner(self) -> None:
         """Confidence-scheduled verify (SGLANG_RAGGED_VERIFY_MODE cap-accept or
@@ -3273,6 +3872,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 positions=positions,
                 extend_lens=ctx_lens,
             )
+            if self._suffix_mode > 0:
+                self._suffix_record_extend(batch, ctx_lens, draft_seq_lens)
 
             if self._dmtp_controller is not None:
                 if getattr(self._dmtp_controller, "uses_hc", False):
@@ -3472,6 +4073,18 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
             block_ids[:, 1:].add_(self._consecutive_mask_offsets)
         dmtp = self._dmtp_controller
+        if self._should_run_w1_bypass(batch=batch, bs=bs, dmtp=dmtp):
+            return self._forward_w1_bypass_step(
+                batch=batch,
+                draft_input=draft_input,
+                block_ids=block_ids,
+                positions_2d=positions_2d,
+                verify_out_cache_loc_2d=verify_out_cache_loc_2d,
+                prefix_lens=prefix_lens,
+                bs=bs,
+                on_publish=on_publish,
+                grammar_barrier=grammar_barrier,
+            )
         draft_slots = block_size if dmtp is None else dmtp.draft_slots
         single_anchor = dmtp is not None and draft_slots == 7
         d9_mode = dmtp is not None and (not single_anchor) and draft_slots < block_size
@@ -3795,6 +4408,28 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tokens[:, 0].copy_(block_ids[:, 0])
             draft_tokens[:, 1:].copy_(draft_next)
 
+        if self._suffix_mode > 0 and self._suffix_mod is not None and dmtp is None:
+            self._ensure_suffix_buffers(bs)
+            _cand_arg = self._selector_sample[0] if self._selector_sample is not None else None
+            _q_arg = self._selector_sample[1] if self._selector_sample is not None else None
+            self._suffix_mod.suffix_search_apply(
+                self._suffix_hist_buf,
+                batch.req_pool_indices.to(torch.int32),
+                prefix_lens,
+                draft_tokens,
+                self._suffix_best_keys[:bs],
+                _cand_arg,
+                _q_arg,
+                self._draft_confidence,
+                self._suffix_stats,
+                None,
+                self._suffix_min_match,
+                64,
+                self._suffix_skip_min,
+                True,
+            )
+            self._suffix_total_steps += 1
+
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
@@ -3804,10 +4439,76 @@ class DFlashWorkerV2(BaseSpecWorker):
         # TARGET_VERIFY uses standard causal masking; custom masks are unnecessary here.
         custom_mask = None
 
+        _use_tree_step = False
+        _verify_positions = positions
+        if self._tree_state is not None and bs == 1 and int(self.block_size) == 8:
+            self._refresh_tree_ctl()
+            _ts = self._tree_state
+            _can_tree = (
+                self._tree_enabled
+                and dmtp is None
+                and not batch.has_grammar
+                and not batch.return_logprob
+                and self._can_skip_verify_logits(batch, batch.sampling_info)
+                and self._draft_sampler is not None
+                and getattr(self._draft_sampler, "scores_out", None) is not None
+                and getattr(self._draft_sampler, "candidate_out", None) is not None
+            )
+            _sbk = (
+                self._suffix_best_keys[:1]
+                if (self._suffix_mode > 0 and self._suffix_best_keys is not None)
+                else None
+            )
+            _s_min = self._suffix_min_match if _sbk is not None else 0
+            if _can_tree:
+                self._tree_ops.tree_select_w8(
+                    draft_tokens[0, :1],
+                    self._draft_sampler.candidate_out[0],
+                    self._draft_sampler.scores_out[0],
+                    _sbk,
+                    draft_tokens[0],
+                    prefix_lens[:1],
+                    _ts["verify_positions"],
+                    _ts["active"],
+                    _ts["parent"],
+                    _ts["depth"],
+                    _ts["anc_mask"],
+                    _ts["ple_ngram_idx"],
+                    _ts["ple_ngram_post"],
+                    _ts["ple_conv_idx"],
+                    _ts["ple_conv_post"],
+                    float(self._tree_beta),
+                    int(_s_min),
+                    False,
+                )
+                _verify_positions = _ts["verify_positions"]
+                _use_tree_step = True
+            else:
+                self._tree_ops.tree_select_w8(
+                    draft_tokens[0, :1],
+                    draft_tokens[0, :1],
+                    _ts["active"].float(),
+                    None,
+                    draft_tokens[0],
+                    prefix_lens[:1],
+                    _ts["verify_positions"],
+                    _ts["active"],
+                    _ts["parent"],
+                    _ts["depth"],
+                    _ts["anc_mask"],
+                    _ts["ple_ngram_idx"],
+                    _ts["ple_ngram_post"],
+                    _ts["ple_conv_idx"],
+                    _ts["ple_conv_post"],
+                    float(self._tree_beta),
+                    0,
+                    True,
+                )
+
         verify_input_ids = draft_tokens.reshape(-1)
         verify_input = DFlashVerifyInput(
             draft_token=verify_input_ids,
-            positions=positions,
+            positions=_verify_positions,
             draft_token_num=int(self.block_size),
             custom_mask=custom_mask,
             capture_hidden_mode=CaptureHiddenMode.FULL,
@@ -3937,24 +4638,42 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         candidates = draft_tokens
-        (
-            accept_len,
-            commit_lens,
-            bonus,
-            out_tokens,
-            new_seq_lens,
-            cap_trim_lens,
-        ) = self._accept_block(
-            candidates=candidates,
-            next_token_logits=logits_output.next_token_logits,
-            sampling_info=sampling_info,
-            draft_input=draft_input,
-            prefix_lens=prefix_lens,
-            bs=bs,
-            target_predict=target_predict,
-            target_sparse_topk=target_sparse_topk,
-            cutoff_verify_lens=None if layout is None else layout.verify_lens,
-        )
+        if _use_tree_step and target_predict is not None:
+            accept_len, commit_lens, bonus, out_tokens, new_seq_lens = (
+                self._next_accept_bonus_buffers(bs)
+            )
+            self._tree_ops.tree_accept_w8(
+                candidates[0],
+                self._tree_state["parent"],
+                target_predict,
+                prefix_lens[:1],
+                accept_len,
+                commit_lens,
+                bonus,
+                out_tokens[0],
+                new_seq_lens,
+                self._tree_state["win_path"],
+            )
+            cap_trim_lens = None
+        else:
+            (
+                accept_len,
+                commit_lens,
+                bonus,
+                out_tokens,
+                new_seq_lens,
+                cap_trim_lens,
+            ) = self._accept_block(
+                candidates=candidates,
+                next_token_logits=logits_output.next_token_logits,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                prefix_lens=prefix_lens,
+                bs=bs,
+                target_predict=target_predict,
+                target_sparse_topk=target_sparse_topk,
+                cutoff_verify_lens=None if layout is None else layout.verify_lens,
+            )
         verify.commit(
             batch,
             logits_output=logits_output,
@@ -4015,6 +4734,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
             _dmtp_async_launched = True
 
+        if _use_tree_step:
+            self._compact_qwen4_tree_states(
+                batch=batch,
+                prefix_lens=prefix_lens,
+                commit_lens=commit_lens,
+                verify_out_cache_loc=verify_out_cache_loc,
+            )
         if self._need_mamba_verify_commit:
             assert seq_lens_pre_verify is not None
             self._update_target_mamba_state_after_verify(
@@ -4023,6 +4749,26 @@ class DFlashWorkerV2(BaseSpecWorker):
                 seq_lens_post_verify=new_seq_lens,
                 commit_lens=commit_lens,
             )
+        if (
+            self._suffix_mode > 0
+            and self._suffix_mod is not None
+            and self._suffix_hist_buf is not None
+        ):
+            self._suffix_mod.suffix_commit_decode(
+                self._suffix_hist_buf,
+                batch.req_pool_indices.to(torch.int32),
+                prefix_lens,
+                out_tokens,
+                commit_lens,
+            )
+        if (
+            self._auto_bypass_enabled
+            and bs >= self._auto_bypass_min_bs
+            and dmtp is None
+            and not batch.has_grammar
+            and not batch.return_logprob
+        ):
+            self._record_bypass_al_async(accept_len, bs)
         if on_publish is not None:
             if confidence is not None:
                 on_publish(new_seq_lens, confidence=confidence)
@@ -4049,6 +4795,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 "DFLASH verify requires target hidden states, but got None."
             )
         hidden = hidden.view(bs, int(self.block_size), -1)
+        if _use_tree_step:
+            hidden = hidden.index_select(1, self._tree_state["win_path"])
 
         if dmtp is not None and not _dmtp_async_launched:
             dmtp.graph_used["target"] = bool(can_run_cuda_graph)
@@ -4123,6 +4871,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._info_dumper.note_non_decode_step()
         if self._verify_planner is not None:
             self._verify_planner.note_non_decode_step()
+        if getattr(self, "_auto_bypass_enabled", False):
+            self._reset_bypass_state()
 
     def _observe_acceptance(
         self,

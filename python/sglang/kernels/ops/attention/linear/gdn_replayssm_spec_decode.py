@@ -1050,7 +1050,26 @@ def _launch_gdn_spec(
         and rawk_buf.stride(1) == max_cache_len * K and rawk_buf.stride(2) == K and rawk_buf.stride(3) == 1
         and beta_buf.stride(1) == max_cache_len and beta_buf.stride(2) == 1
     ):
-        from sglang.srt.layers.sm89_qwen4_p5_helpers import get_replayssm_ext
+        from sglang.srt.layers.sm89_qwen4_p5_helpers import (
+            get_qwen4_tree_state,
+            get_replayssm_ext,
+            get_replayssm_tree_ext,
+        )
+        _ts_rs = get_qwen4_tree_state() if (B == 1 and max_spec_len == 8) else None
+        if _ts_rs is not None:
+            _rs_t = get_replayssm_tree_ext()
+            if _rs_t is not None:
+                _rs_t.gdn_replayssm_spec_circular_bf16(
+                    q, k, v, a, b, A_log, dt_bias, out, checkpoint_state,
+                    d_cache, k_cache, g_cache, rawv_buf, rawk_buf, beta_buf,
+                    query_start_loc, ssm_state_indices, replay_indices,
+                    write_pos, cache_base, is_flush,
+                    float(scale), int(max_cache_len),
+                    bool(use_qk_l2norm_in_kernel), bool(is_flush_kernel),
+                    bool(store_exact_raw), bool(store_residual), int(null_block_id), 0,
+                    _ts_rs["parent"], _ts_rs["anc_mask"], _ts_rs["active"],
+                )
+                return
         _rs = get_replayssm_ext()
         if _rs is not None:
             if not getattr(_rs, "_sm89_rs_logged", False):

@@ -1563,23 +1563,55 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
-            mixed_qkv_reshaped = mixed_qkv.view(
-                batch_size, draft_token_num, -1
-            ).transpose(1, 2)
-            mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
-                mixed_qkv_reshaped,
-                conv_states,
-                layer.conv_weights,
-                layer.bias,
-                layer.activation,
-                conv_state_indices=cache_indices[:batch_size],
-                intermediate_conv_window=intermediate_conv_window_cache,
-                intermediate_state_indices=intermediate_state_indices[:batch_size],
-                retrieve_next_token=retrieve_next_token,
-                retrieve_next_sibling=retrieve_next_sibling,
-                retrieve_parent_token=retrieve_parent_token,
+            from sglang.srt.layers.sm89_qwen4_p5_helpers import (
+                get_qwen4_tree_state,
+                get_tree_ops_ext,
             )
-            mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
+
+            _ts_gdn = (
+                get_qwen4_tree_state()
+                if (
+                    batch_size == 1
+                    and draft_token_num == 8
+                    and mixed_qkv.is_cuda
+                    and mixed_qkv.dtype == torch.bfloat16
+                    and conv_states.dtype == torch.bfloat16
+                    and layer.conv_weights.shape[-1] == 4
+                )
+                else None
+            )
+            if _ts_gdn is not None:
+                mixed_qkv = get_tree_ops_ext().sm89_tree_conv1d_w8(
+                    mixed_qkv,
+                    conv_states,
+                    layer.conv_weights,
+                    layer.bias,
+                    intermediate_conv_window_cache,
+                    _ts_gdn["ple_conv_idx"],
+                    cache_indices[:1],
+                    intermediate_state_indices[:1]
+                    if intermediate_state_indices is not None
+                    else None,
+                    layer.activation in ("silu", "swish"),
+                )
+            else:
+                mixed_qkv_reshaped = mixed_qkv.view(
+                    batch_size, draft_token_num, -1
+                ).transpose(1, 2)
+                mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
+                    mixed_qkv_reshaped,
+                    conv_states,
+                    layer.conv_weights,
+                    layer.bias,
+                    layer.activation,
+                    conv_state_indices=cache_indices[:batch_size],
+                    intermediate_conv_window=intermediate_conv_window_cache,
+                    intermediate_state_indices=intermediate_state_indices[:batch_size],
+                    retrieve_next_token=retrieve_next_token,
+                    retrieve_next_sibling=retrieve_next_sibling,
+                    retrieve_parent_token=retrieve_parent_token,
+                )
+                mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
         else:
             if forward_metadata.has_mamba_track_mask:
                 mixed_qkv_to_track = mixed_qkv[

@@ -9,65 +9,67 @@
 
 **[English](README.md)** | **中文**
 
-基于 [**SGLang**](https://github.com/sgl-project/sglang)（Qwen4 day-0 commit `b69214f35`）深度定制的单卡 **RTX 4090 48GB (`sm_89`)** 极限推理分支，原生支持 **`Qwen4-35B-A3B-NVFP4`** 与 **`Qwen4-35B-A3B-FP8`**（纯文本 + 原生 BF16 视觉多模态，**主模型权重 100% 原生无损 & Target Greedy `lm_head` 100% Bit-Exact**）：256 专家全驻留 GPU、**19 个零寄存器溢出定制 SM89 CUDA 扩展** + **`FI-SM89-Opt`** CuTe-DSL GDN 算子，**完整支持 DMTP-FP8 / DFlash2-FP8 / 零额外显存优化版原生 MTP 三种投机解码模式（自动识别切换）**：
+基于 [**SGLang**](https://github.com/sgl-project/sglang)（Qwen4 day-0 commit `b69214f35`）深度定制的单卡 **RTX 4090 48GB (`sm_89`)** 极限推理分支，原生支持 **`Qwen4-35B-A3B-NVFP4`** 与 **`Qwen4-35B-A3B-FP8`**（纯文本 + 原生 BF16 视觉多模态，**主模型权重 100% 原生无损 & Target Greedy `lm_head` 100% Bit-Exact**）：256 专家全驻留 GPU、**23 个零寄存器溢出定制 SM89 CUDA 扩展** + **`FI-SM89-Opt`** CuTe-DSL GDN 算子，**完整支持 DFlash2-FP8（`v2.7.0` 全能默认）/ DMTP-FP8 / 零额外显存优化版原生 MTP 三种投机解码模式（自动识别切换）**：
 
-- **`v2.6.0` Nsight Roofline SM89 极限优化亮点（主模型 100% Bit-Exact / 无损）**：
-  - **Prefill 全线提速 `+3.5% ~ +5.5%`（冷启动 `27.8K` / 128K Chat-NIH `30.8K tok/s`）**：修复并默认开启无损 `QSA_PF_V24`（`FWHT-256` + `535 TOPS` INT8 QK + `660 TFLOPS` FP8 PV，`-8.96 ms/chunk`，32K–256K Needle **100% 全通**）；解锁 `FI-SM89-Opt` Prefill GDN **Sigmoid** 融合 Gated RMSNorm（`gdn_ln: 120× → 0×`，`-13.85 ms / 4×8K`）并补全启动预热（消除首次长文冷编译卡顿）；新增 NVFP4 MoE Prefill `mslab_w2` `Ws` 预取（`-3.30 ms`）与 QSA Indexer L2 工作区收紧（`128 → 64 MB`）。
-  - **Decode 全面提速（`NVFP4` 高命中 `B=32` 整批突破 `10,335` / 峰值 `11,818 tok/s`！）**：新增 `FWHT-2048` + `1-Barrier v26` Bit-Exact CS-INT8 Target `lm_head`（`M=256: 920 → 691 μs`）与零溢出 `1bar_v26_topk` Draft `lm_head`；将融合 `in_proj_qkvzba`（`N=12352, K=2048`）路由至 `sm89_bf16_lt_v2`（`B=32: 97.4 → 69.6 μs`，`-0.83 ~ -1.14 ms/step`）；为 DFlash2/DMTP `M <= 192`（`B=1..24`）贪婪 Draft 接入 W4 Group-32 粗筛 + BF16 Top-64 精确重排（`B=1 -214 μs/step`、`B=10 -177~261 μs/step`，`B=32 M=224` 自动走更快的 `1bar_v26_topk`）。
-- **DMTP-FP8（`D-MTP` = 原生 QSA MTP + 并行 DFlash2 — 日常单路 `temp=0` & `temp=1` 对话王者）**：集成 **DMTP-1..7 SM89 极限算子** 与 **Draft 混合 SWA Ring + 1 层 Full KV**（NVFP4 **`1.46M`** / FP8 **`345K`** 纯显存 KV），在 11 条真实日常对话中取得最高平均接收长度（NVFP4 `temp=0` **`320.4 tok/s`** `al=3.407`、`temp=1` **`282.0 tok/s`**；FP8 `temp=0` **`277.3 tok/s`** `al=3.432`、`temp=1` **`239.5 tok/s`**），同时 NVFP4 高命中 `B=32` 整批达 **`10,220 tok/s`**、FP8 `B=10` 整批 **`3,834.4 tok/s`**（峰值 **`4,583`**）。
-- **DFlash2-FP8（`block_size=8` — 最快 Prefill、最高高命中 / 数学 / 代码吞吐与超大 GPU KV）**：无需主模型 MTP 权重，纯显存 KV 达 NVFP4 **`1.93M` `@0.89`（`W4=0` 时 `1.97M` / `@0.91` 约 `2.10M`）**、FP8 **`509K` `@0.93`（`W4=0` 时 `554.6K`）**；冷启动 Prefill 三方最快（NVFP4 **`27.8K`** / FP8 **`27.5K`**，128K Chat-NIH 达 **`30.8K`**）；高命中 `B=1` **`756.6` NVFP4 / `661.9` FP8**、`B=32` 整批 **`10,335` / 峰值 `11,818 tok/s`**，Math **`612.4` NVFP4 / `461.3` FP8**。
-- **零额外显存优化版原生 MTP（`NEXTN`, `steps=3, topk=1, draft_tokens=4` — 高并发非共享编码 & 免额外草稿权重王者）**：仅使用 Qwen4 主模型内置 MTP 层，集成 **5 项严格零额外显存 SM89 优化**（`MTP-0..4`），GPU KV 扩展至 NVFP4 **`1.86M`（`+29.4%`）**、FP8 **`535.2K`（`2.21×`）**，并在 **非共享高并发编码（NVFP4 `B=32` `3,194.7 tok/s`，FP8 `B=10` `1,074.8 tok/s`）** 与 **预热 `B=8` 日常并发混合（NVFP4 `798.4` / FP8 `571.6` 整批，峰值 `1,134 / 905`）** 斩获三方第一！
+- **`v2.7.0` 严格无损投机解码三重升级（`KL = 0.0`，新增 4 个 SM89 CUDA 扩展，Prefill 零回退）**：
+  - **零同步 GPU Suffix 混合草稿器（`sm89_suffix_draft.cu`，Mode 1A `min_match=6`，耗时 `6.6–10.1 μs`，显存仅 `8.5 MB` NVFP4 / `3.0 MB` FP8）**：每请求维护 64K-token GPU 环形历史表，内建 64-bit 多模态伪 token 哈希防护与精确 Dirac `q_row=1.0` 采样支持。代码/JSON/配置/文档修改（`EDIT t=1.0`）暴涨 **`+28.7%`**（NVFP4 `506.4 → 651.8 tok/s`，`cn_doc_revise +54.7%`；FP8 `566.8 tok/s`），预热日常并发 `B=8`（`t=1.0`）提速 **`+14.8%`**（`689.1 → 791.0`，峰 `1,025.8`），高命中原文复写达成满分 `al=8.000`（NVFP4 `B=32` 整批 **`10,660` / 峰值 `12,108 tok/s`**，FP8 `B=10` **`4,232 tok/s`**！）。
+  - **SM89 CUDA `c=1` `W=8` 置信度剪枝 Tree Verify（`sm89_tree_ops.cu` + `sm89_qwen4_replayssm_tree.cu` + `sm89_qwen4_p7_tree.cu`，零额外 MoE 带宽，零额外 KV 显存）**：把高置信度分支树无损塞入现有 `W=8` CUDA Graph 槽位，贯通 ReplaySSM v8（`0.000000` bit-exact 误差）、GDN Conv1D、QSA FP4 KV + 压缩 Indexer Ring 与 PLE N-gram/ShortConv。将 **DFlash2-FP8 日常对话 `temp=0`（11 条均值）** 从 NVFP4 **`282.1 → 341.9 tok/s`（`+21.2%`）**、FP8 **`242.2 → 292.9 tok/s`（`+20.9%`）** — **双双反超 DMTP-FP8（`320.4` / `277.3`）达 `+5.6% ~ +6.7%`，同时完整保留 `1.93M` NVFP4 / `468K` FP8 纯显存 KV 且无需主模型 MTP 权重！** 超长多轮 `232K–245K` `temp=0` 飙升至 NVFP4 **`355.9 tok/s`（`+21.3%`）** / FP8 **`289.7 tok/s`**！
+  - **轻量静态 `W=1` 零同步 Auto-Bypass（`B >= 8`，零 scatter/gather，彻底消除 `COMPACT` 回退）**：摒弃 SGLang 较重的 `RaggedVerifyMode.COMPACT`（曾令 ReplaySSM v8 编码/高命中回退 `-6% ~ -17%`），改用 1-step-delayed 异步 pinned `event.query()` 命中率追踪 + 原生静态 `W=1` `TARGET_VERIFY` CUDA Graph。低命中散文 `B=10 / B=32` 提速至 NVFP4 **`977.5` 纯解码 / `881.8` 整批（`+11.6% ~ +21.7%`）** 与 **`2,170` 稳态（`1,794` 整批）**、FP8 **`856.6` 稳态（`794.6` 整批）**；同时提升 **非共享编码**（NVFP4 `B=32` `3,071.2`，**FP8 `B=10` `1,204.4` 登顶第一！**）并将 **高命中** 推至历史新高（NVFP4 `B=32` `10,660`，**FP8 `B=10` `4,232` 登顶第一！**）。
+  - **严格无损精度验收**：同进程主模型自洽审计 `top5 = 99.6%–99.9%`（覆盖 `B=1` Tree+Suffix 及 `B=10` `W=1` Bypass 贪婪与采样）、Vision PASS、Logprob PASS、**Chat-NIH 32K–256K 4/4 全通（NVFP4，128K Prefill `31.1K tok/s`）& 32K–128K 3/3 全通（FP8，128K Prefill `30.7K tok/s`）**。
+- **继承 `v2.6.0` Nsight Roofline SM89 底层优化**：无损 `QSA_PF_V24`（`FWHT-256` INT8 QK + FP8 PV，Prefill `27.7K–31.1K tok/s`）、`FI-SM89-Opt` Prefill GDN Sigmoid 融合 Gated RMSNorm 与启动预热、`FWHT-2048` + `1-Barrier v26` Bit-Exact CS-INT8 Target `lm_head` 与 `1bar_v26_topk` Draft `lm_head`、W4 Group-32 + BF16 Top-64 精确重排 Draft `lm_head`（`M<=192`）、`sm89_bf16_lt_v2` 融合 `in_proj_qkvzba` 及 NVFP4 MoE `mslab_w2` `Ws` 预取。
+- **DFlash2-FP8（`v2.7.0` — 现已全面登顶：日常 `temp=0`、超长文 `232K–245K`、EDIT、高命中、数学/代码、FP8 编码与最大 KV！）**：无需主模型 MTP 权重，纯显存 KV 达 NVFP4 **`1.93M` `@0.89`（`W4=0` 时 `1.97M` / `@0.91` 约 `2.10M`）**、FP8 **`468K` `@0.925`（3× HiCache `1.87M`）**；Prefill 最快（**`27.7K–31.1K`**），日常 `temp=0` 均值 **`341.9` NVFP4 / `292.9` FP8**，超长文 `232K–245K` **`355.9` / `289.7`**，EDIT `t=1.0` **`651.8` / `566.8`**，高命中 `B=1` **`771.9` / `652.8`**，高命中并发 NVFP4 `B=32` **`10,660` 整批 / `12,108` 峰值**、FP8 `B=10` **`4,232 tok/s`**！
+- **DMTP-FP8（`D-MTP` = 原生 QSA MTP + 并行 DFlash2 — 单路 `temp=1.0` 开放采样最快）**：集成 **DMTP-1..7 SM89 极限算子** 与 **Draft 混合 SWA Ring + 1 层 Full KV**（NVFP4 **`1.46M`** / FP8 **`345K`** 纯显存 KV），单路 `temp=1.0` 开放采样日常对话最快（NVFP4 **`282.0`** / FP8 **`239.5 tok/s`**）。
+- **零额外显存优化版原生 MTP（`NEXTN`, `steps=3, topk=1, draft_tokens=4` — 免草稿权重 & NVFP4 `B=32` 非共享编码第一）**：仅使用 Qwen4 主模型内置 MTP 层，集成 **5 项严格零额外显存 SM89 优化**（`MTP-0..4`），GPU KV 达 NVFP4 **`1.86M`** / FP8 **`535.2K`**，NVFP4 `B=32` 非共享编码达 **`3,195 tok/s`**！
 
 ---
 
-## 同环境三方实测对比（`v2.6.0`，单卡 RTX 4090 48GB，Pure-VRAM 严格对齐）
+## 同环境三方实测对比（`v2.7.0`，单卡 RTX 4090 48GB，Pure-VRAM 严格对齐）
 
-> 三种投机解码方案均在**完全一致的 Pure-VRAM 主模型配置**（NVFP4：`MEM_FRAC=0.89, B=32, Mamba=128`；FP8：`MEM_FRAC=0.93, B=10, Mamba=48`；关闭 HiCache）与相同数据集下实测。主模型权重 **100% 原生无损**，Target Greedy `lm_head` 采用 **100.000% Bit-Exact FWHT-2048 Cauchy-Schwarz INT8 粗筛 + BF16 精确复核**。
+> 三种投机解码方案均在 **Pure-VRAM** 主模型配置（NVFP4：`MEM_FRAC=0.89, B=32, Mamba=128`；FP8：DFlash2 `v2.7.0` `MEM_FRAC=0.925` / MTP & DMTP `0.93`，`B=10, Mamba=48`；关闭 HiCache）与相同数据集下实测。主模型权重 **100% 原生无损**，Target Greedy `lm_head` 采用 **100.000% Bit-Exact FWHT-2048 Cauchy-Schwarz INT8 粗筛 + BF16 精确复核**。
 > 指标口径：`al` 为每轮 Target Verify 平均接收 token 数（含 1 个 bonus token；MTP `s3/d4` 上限 `4.0`，DFlash2/DMTP `b8` 上限 `8.0`）；`ar` 为草稿槽位命中率 `= (al - 1) / (draft_width - 1)`。
 
-### 1. `Qwen4-35B-A3B-NVFP4` — 原版 MTP（优化前 → 后）vs DFlash2-FP8 vs DMTP-FP8（`MEM_FRAC=0.89`，`B=32`）
+### 1. `Qwen4-35B-A3B-NVFP4` — 原版 MTP（优化前 → 后）vs **DFlash2-FP8（`v2.7.0`）** vs DMTP-FP8（`MEM_FRAC=0.89`，`B=32`）
 
-| 测试场景（`NVFP4`，Pure-VRAM `0.89`） | Stock MTP (`s3/d4`) | **Opt MTP (`s3/d4`，零额外显存)** *(速度 / `al` / `ar`)* | **DFlash2-FP8 (`b8`)** *(速度 / `al` / `ar`)* | **DMTP-FP8 (`b8`)** *(速度 / `al` / `ar`)* |
+| 测试场景（`NVFP4`，Pure-VRAM `0.89`） | Stock MTP (`s3/d4`) | **Opt MTP (`s3/d4`，零额外显存)** *(速度 / `al` / `ar`)* | **DFlash2-FP8 `v2.7.0` (`b8`+Suffix+Tree+W1)** *(速度 / `al` / `ar`)* | **DMTP-FP8 (`b8`)** *(速度 / `al` / `ar`)* |
 |---|---:|---:|---:|---:|
-| **GPU KV 上下文容量（tokens）** | `1,440,512` | **`1,863,808`**（`+29.4%`，净省 `865 MB`） | **`1,927,168`** 🏆 *（`W4=0` 时 `1.97M`）* | `1,464,640` |
-| **冷启动 Prefill `47.2K / 55.1K / 70.7K / 117.6K`** | `25.4K / 24.3K / 25.2K / 24.7K` | `27.2K / 27.3K / 27.1K / 26.7K` | **`27.6K / 27.8K / 27.6K / 27.3K`** 🏆 *(128K `30.8K`)* | `27.0K / 27.0K / 26.9K / 26.6K` |
-| **批量 Prefill `B=4×6K` / 前缀 `68.4K` `B=1` TTFT** | `24.6K` / `53.2 ms` | `25.4K` / **`64.9 ms`** 🏆 | **`25.7K`** 🏆 / `74.7 ms` | `24.4K` / `70.1 ms` |
-| **Math / CN+Code 质量题 (`temp=0`)** | `281.3` / `256.8` | `331.2` (`3.58`/`86%`) / `315.4` (`3.34`/`78%`) | **`612.4`** (`5.64`/`66%`) / **`498.8`** (`4.85`/`55%`) 🏆 | `455.5` (`4.77`/`54%`) / `432.4` (`4.19`/`46%`) |
-| **`B=1` 常规技术长文（中位数）** | `194.4` | `238.7` / `2.694` / `56.6%` | **`271.5`** / **`2.724`** / `24.6%` 🏆 | `254.8` / `2.533` / `21.9%` |
-| **非共享并发编码 `B=10`（单路）** | `1,129` (`136.4`) | `1,360.5` (`152.8`) / `2.633` / `54.7%` | **`1,363.5`** (`154.6`) / `2.840` / `26.5%` 🏆 | `1,272.3` (`148.0`) / `2.847` / `26.3%` |
-| **非共享并发编码 `B=24`（单路）** | `2,242` (`108.5`) | **`2,588.1`** (`124.8`) / `2.633` / `54.3%` 🏆 | `2,386.8` (`113.7`) / `2.750` / `25.0%` | `2,403.2` (`113.8`) / `2.800` / `26.0%` |
-| **非共享并发编码 `B=32`（单路）** | `2,741` (`97.0`) | **`3,194.7`** (`115.7`) / `2.650` / `55.0%` 🏆 | `2,868.9` (`106.8`) / `2.770` / `25.3%` | `2,789.4` (`101.5`) / `2.743` / `25.0%` |
-| **高命中 `B=1` (`bench_true_hh`)** | `295.7` (`13.53ms`) | `357.8` (`11.18ms`) / `4.000` / `100%` | **`756.6`** (`10.44ms`) / `7.900` / `98.6%` 🏆 | `733.7` (`10.83ms`) / `7.950` / `99.3%` |
-| **高命中 `B=10 / B=24 / B=32`** | `2,484 / 4,096 / 5,225` | `2,967 / 5,190 / 6,494` (`al=4.000`, 峰 `6,916`) | **`4,544 / 8,691 / 10,335`** (`al≈7.96`, 峰 **`11,818`**) 🏆 | `4,283 / 8,547 / 10,220` (`al≈7.94`) |
-| **日常对话 `temp=0`（11 条均值）** | `210.7` (`2.853`/`61.7%`) | `259.7` / `2.903` / `63.5%` | `282.1` / `2.817` / `26.0%` | **`320.4`** / **`3.407`** / `34.5%` 🏆 |
-| **日常超长多轮 `232K–245K` (`temp=0`)** | `200.5` (`2.778`/`59.3%`) | `249.9` / `2.847` / `61.7%` | **`293.5`** / `3.130` / `30.5%` 🏆 | `287.9` / **`3.535`** / `36.3%` |
-| **日常对话 `temp=1`（11 条均值）** | `194.5` (`2.687`/`56.2%`) | `235.0` / `2.803` / `60.0%` | `276.2` *(n=10)* / `3.033` / `29.1%` | **`282.0`** / **`3.164`** / `30.9%` 🏆 |
-| **日常并发混合 `B=8`（`temp=1.0`，预热稳态）** | `752.1`（峰 `894`） | **`798.4`**（峰 **`1,133.5`**）/ `2.613` / `53.7%` 🏆 | `722.5`（峰 `972.6`）/ `2.440` / `20.7%` | `762.5`（峰 `1,080.7`）/ `2.857` / `26.7%` |
-| **Vision + Logprob + NIH (`64K–256K`) + Chat-NIH (`32K–256K`)** | 通过 | **全部通过（NIH 3/3 + Chat-NIH 4/4）** | **全部通过（NIH 3/3 + Chat-NIH 4/4）** | **全部通过（NIH 3/3 + Chat-NIH 4/4）** |
+| **GPU KV 上下文容量（tokens）** | `1,440,512` | `1,863,808`（`+29.4%`，净省 `865 MB`） | **`1,927,168`** 🏆 *（`W4=0` 时 `1.97M`，相对 v2.6 零损失）* | `1,464,640` |
+| **冷启动 Prefill `55K / 95K / 110K` & 128K Chat-NIH** | `24.3K / — / —` | `27.3K / — / —` | **`27.6K / 27.7K / 27.4K`** 🏆 *(128K **`31.1K`**)* | `27.0K / — / —` |
+| **Math / CN+Code 质量题 (`temp=0`)** | `281.3` / `256.8` | `331.2` (`3.58`/`86%`) / `315.4` (`3.34`/`78%`) | **`557.1–612.4`** / **`542.0`** 🏆 | `455.5` / `432.4` |
+| **代码/JSON/配置/文档修改 (`EDIT t=0 / t=1.0`)** | — | — | **`706.4` (`7.22`) / `651.8` (`7.04`, `+28.7%`)** 🏆 | — |
+| **非共享并发编码 `B=10`（整批 / 稳态）** | `1,129` | `1,360.5` | **`1,640.4`** *(稳态 `1,961`)* / `3.465` 🏆 | `1,272.3` |
+| **非共享并发编码 `B=24`（整批 / 稳态）** | `2,242` | `2,588.1` | **`2,679.7`** *(稳态 `3,136`)* / `3.455` 🏆 | `2,403.2` |
+| **非共享并发编码 `B=32`（整批 / 稳态）** | `2,741` | **`3,194.7`** (`115.7`/路) 🏆 | `3,071.2` *(稳态 `3,555`，较 v2.6 `+3.3%`)* | `2,789.4` |
+| **低命中散文 `B=10 / B=32`（`W=1` Bypass）** | — | — | **`881.8` (纯 `977.5`) / `1,793.8` (稳态 `2,170`)** 🏆 | — |
+| **高命中 `B=1` (`bench_true_hh`)** | `295.7` (`13.53ms`) | `357.8` (`11.18ms`) / `4.000` / `100%` | **`771.9`** (`10.36ms`) / **`8.000`** / **`100%`** 🏆 | `733.7` (`10.83ms`) / `7.950` |
+| **高命中 `B=10 / B=24 / B=32`** | `2,484 / 4,096 / 5,225` | `2,967 / 5,190 / 6,494` (`al=4.000`) | **`4,597 / 8,910 / 10,660`** (`al=8.000`, 峰 **`12,108`**) 🏆 | `4,283 / 8,547 / 10,220` |
+| **日常对话 `temp=0`（11 条均值）** | `210.7` (`2.853`) | `259.7` / `2.903` / `63.5%` | **`341.9`** (`+21.2%` vs v2.6!) / `3.362` / `33.7%` 🏆 | `320.4` / `3.407` / `34.5%` |
+| **日常超长多轮 `232K–245K` (`temp=0`)** | `200.5` (`2.778`) | `249.9` / `2.847` / `61.7%` | **`355.9`** (`+21.3%` vs v2.6!) / **`3.647`** / `38.0%` 🏆 | `287.9` / `3.535` / `36.3%` |
+| **日常对话 `temp=1`（11 条均值）** | `194.5` (`2.687`) | `235.0` / `2.803` / `60.0%` | `269.9` / `2.802` / `25.8%` | **`282.0`** / **`3.164`** / `30.9%` 🏆 |
+| **日常并发混合 `B=8`（`temp=1.0`，预热稳态）** | `752.1`（峰 `894`） | **`798.4`**（峰 **`1,133.5`**）🏆 | `791.0`（峰 `1,025.8`，较 v2.6 **`+14.8%`**!）/ `2.630` | `762.5`（峰 `1,080.7`） |
+| **Vision + Logprob + Chat-NIH (`32K–256K`) + 审计** | 通过 | **全部通过（Chat-NIH 4/4）** | **全部通过（Vision + Logprob + Chat-NIH 4/4 + `top5 99.9%`）** | **全部通过（Chat-NIH 4/4）** |
 
-### 2. `Qwen4-35B-A3B-FP8` — 原版 MTP（优化前 → 后）vs DFlash2-FP8 vs DMTP-FP8（`MEM_FRAC=0.93`，`B=10`）
+### 2. `Qwen4-35B-A3B-FP8` — 原版 MTP（优化前 → 后）vs **DFlash2-FP8（`v2.7.0`）** vs DMTP-FP8（`B=10`）
 
-| 测试场景（`FP8`，Pure-VRAM `0.93`） | Stock MTP (`s3/d4`) | **Opt MTP (`s3/d4`，零额外显存)** *(速度 / `al` / `ar`)* | **DFlash2-FP8 (`b8`)** *(速度 / `al` / `ar`)* | **DMTP-FP8 (`b8`)** *(速度 / `al` / `ar`)* |
+| 测试场景（`FP8`，Pure-VRAM） | Stock MTP (`0.93`) | **Opt MTP (`0.93`，零额外显存)** *(速度 / `al` / `ar`)* | **DFlash2-FP8 `v2.7.0` (`0.925`, Suffix+Tree+W1)** *(速度 / `al` / `ar`)* | **DMTP-FP8 (`0.93`)** *(速度 / `al` / `ar`)* |
 |---|---:|---:|---:|---:|
-| **GPU KV 上下文容量（tokens）** | `242,624` *(放不下 245K)* | **`535,168`**（较原版 **`2.21×`**！）🏆 | `509,120` *（`W4=0` 时 `554.6K`，3× HiCache `2.04M`）* | `344,960` *（3× HiCache `1.38M`）* |
-| **冷启动 Prefill `47.2K / 55.1K / 70.7K / 117.6K`** | `25.6K / 25.5K / 25.6K / 24.9K` | `27.1K / 27.2K / 27.0K / 26.6K` | **`27.5K / 27.5K / 27.4K / 26.9K`** 🏆 *(128K `30.3K`)* | `26.5K / 26.8K / 26.7K / 26.4K` |
-| **批量 Prefill `B=4×6K` / 前缀 `68.4K` `B=1` TTFT** | `24.7K` / — | `24.9K` / `84.8 ms` | **`25.4K`** 🏆 / **`71.2 ms`** 🏆 | `23.7K` / `107.7 ms` |
-| **Math / CN+Code 质量题 (`temp=0`)** | `270.2` / `226.5` | `315.8` (`3.45`/`82%`) / `308.1` (`3.40`/`80%`) | **`461.3`** (`4.79`/`54%`) / **`384.1`** (`4.53`/`50%`) 🏆 | `382.8` (`4.18`/`45%`) / `310.5` (`4.25`/`47%`) |
-| **`B=1` 常规技术长文（中位数）** | `202.7` | `228.5` / `2.496` / `49.7%` | **`239.9`** / **`2.906`** / `27.4%` 🏆 | `231.0` / `2.790` / `25.5%` |
-| **非共享并发编码 `B=10`（单路）** | `943.8` (`105.4`) | **`1,074.8`** (`121.7`) / `2.700` / `56.7%` 🏆 | `1,018.4` (`117.0`) / `2.863` / `26.3%` | `939.6` (`110.1`) / `2.805` / `26.0%` |
-| **高命中 `B=1` (`bench_true_hh`)** | `297.9` (`13.43ms`) | `356.1` (`11.23ms`) / `4.000` / `100%` | **`661.9`** (`12.09ms`) / `8.000` / `100%` 🏆 | `630.3` (`12.65ms`) / `7.975` / `99.6%` |
-| **高命中 `B=10` (`bench_true_hh`)** | `2,270` (`17.62ms`) | `2,606` (`15.35ms`, 峰 `2,827`) / `4.000` / `100%` | `3,745` (`21.25ms`, 峰 `4,296`) / `7.960` / `99.4%` | **`3,834.4`** (`20.76ms`, 峰 **`4,583`**) / `7.960` / `99.4%` 🏆 |
-| **日常对话 `temp=0`（11 条均值）** | `229.6` *(前 8 条)* | `252.7` / `2.827` / `61.0%` | `242.2` / `2.897` / `27.1%` | **`277.3`** / **`3.432`** / `34.7%` 🏆 |
-| **日常超长多轮 `232K–245K` (`temp=0`)** | 显存不足 | `252.8` / `2.926` / `64.2%` | **`278.8`** / `3.323` / `33.2%` 🏆 | `268.7` / **`3.522`** / `36.0%` |
-| **日常对话 `temp=1`（11 条均值）** | `197.7` *(前 8 条)* | `230.5` / `2.721` / `57.4%` | `225.9` / `2.869` / `26.8%` | **`239.5`** / **`3.280`** / `32.6%` 🏆 |
-| **日常超长多轮 `232K–245K` (`temp=1`)** | 显存不足 | `239.6` / `2.878` / `62.6%` | **`253.7`** / **`3.262`** / `32.3%` 🏆 | `219.7` / `3.157` / `30.8%` |
-| **日常并发混合 `B=8`（`temp=1.0`，预热稳态）** | `579.2`（峰 `783`） | **`571.6`**（峰 **`904.9`**）/ `2.493` / `49.7%` 🏆 | `415.1` *（纯显存淘汰）* / 峰 `746.4` | `343.5` *（纯显存淘汰；3× HiCache `549+`）* / 峰 `796.1` |
-| **Vision + Logprob + NIH (`64K–256K`) + Chat-NIH (`32K–128K`)** | 通过 | **全部通过（NIH 3/3 + Chat-NIH 3/3）** | **全部通过（NIH 3/3 + Chat-NIH 3/3）** | **全部通过（NIH 3/3 + Chat-NIH 3/3）** |
+| **GPU KV 上下文容量（tokens）** | `242,624` *(放不下 245K)* | **`535,168`**（较原版 **`2.21×`**！）🏆 | `467,712` *（3× HiCache `1.87M`，+240MB 多模态安全余量）* | `344,960` *（3× HiCache `1.38M`）* |
+| **冷启动 Prefill `55.1K` / 128K Chat-NIH** | `25.5K` / — | `27.2K` / — | **`27.8K`** / **`30.7K`** 🏆 | `26.8K` / — |
+| **Math / CN+Code 质量题 (`temp=0`)** | `270.2` / `226.5` | `315.8` / `308.1` | **`509.9`** (`5.16`) / **`393.9`** (`4.45`) 🏆 | `382.8` / `310.5` |
+| **代码/JSON/配置/文档修改 (`EDIT t=0 / t=1.0`)** | — | — | **`587.5` (`7.40`) / `566.8` (`7.38`)** 🏆 | — |
+| **非共享并发编码 `B=10`** | `943.8` | `1,074.8` / `2.700` | **`1,204.4`**（较 v2.6 **`+18.3%`**!）/ `3.180` 🏆 | `939.6` |
+| **低命中散文 `B=10`（`W=1` Bypass）** | — | — | **`794.6` 整批 / `856.6` 稳态**（`temp=1.0` `715.9`）🏆 | — |
+| **高命中 `B=1` (`bench_true_hh`)** | `297.9` (`13.43ms`) | `356.1` (`11.23ms`) / `4.000` | **`652.8`** (`12.25ms`) / **`8.000`** / **`100%`** 🏆 | `630.3` (`12.65ms`) |
+| **高命中 `B=10` (`bench_true_hh`)** | `2,270` (`17.62ms`) | `2,606` (`15.35ms`, 峰 `2,827`) | **`4,231.6`** (`18.49ms`，较 v2.6 **`+13.0%`**!) 🏆 | `3,834.4` (`20.76ms`, 峰 `4,583`) |
+| **日常对话 `temp=0`（11 条均值）** | `229.6` *(前 8 条)* | `252.7` / `2.827` / `61.0%` | **`292.9`**（较 v2.6 **`+20.9%`**!）/ **`3.471`** / `35.2%` 🏆 | `277.3` / `3.432` / `34.7%` |
+| **日常超长多轮 `232K–245K` (`temp=0`)** | 显存不足 | `252.8` / `2.926` / `64.2%` | **`289.7`** / **`3.688`** / `38.3%` 🏆 | `268.7` / `3.522` / `36.0%` |
+| **日常对话 `temp=1`（11 条均值）** | `197.7` *(前 8 条)* | `230.5` / `2.721` / `57.4%` | `230.4` / `2.920` / `27.4%` | **`239.5`** / **`3.280`** / `32.6%` 🏆 |
+| **日常超长多轮 `232K–245K` (`temp=1`)** | 显存不足 | `239.6` / `2.878` / `62.6%` | `237.4` / `2.987` / `28.3%` | `219.7` / `3.157` / `30.8%` |
+| **Vision + Logprob + Chat-NIH (`32K–128K`) + 审计** | 通过 | **全部通过（Chat-NIH 3/3）** | **全部通过（Vision + Logprob + Chat-NIH 3/3 + `top5 99.7%`）** | **全部通过（Chat-NIH 3/3）** |
 
-> **如何选型？**
-> - **DMTP-FP8**：单路日常对话（`temp=0` 与 `temp=1` 均列第一）及 `2K–128K` 中长交互问答最快（NVFP4 **`320.4 / 282.0`**、FP8 **`277.3 / 239.5 tok/s`**），同时高命中保持 **`10,220`（NVFP4 `B=32`）** 与 **`3,834`（FP8 `B=10`，峰 `4,583`）**。
-> - **DFlash2-FP8**：追求最快冷启动 Prefill（`27.8K` / 128K `30.8K`）、高命中/代码编辑/数学推理（NVFP4 `757 / 10,335` 整批 / `11,818` 峰值，FP8 `B=1` `662`）、`232K–245K` 超长文以及最大纯显存 KV（NVFP4 `1.93M–2.10M`，设 `SGLANG_DMTP_DRAFT_W4_LM_HEAD=0` 可再增 `+45K` 纯显存 KV）首选。
-> - **优化版原生 MTP（`--spec-mode mtp`，免下载草稿权重）**：**高并发非共享编码（NVFP4 `B=24/32` `3,195`、FP8 `B=10` `1,075` 均列第一）**、**`B=8` 日常并发混合（NVFP4 `798` / FP8 `572`）** 以及追求**严格零额外显存开销**（NVFP4 `1.86M` / FP8 `535K` KV）时的首选。
+> **如何选型（`v2.7.0`）？**
+> - **DFlash2-FP8（`v2.7.0` 默认，综合首选）**：现已在几乎所有核心场景全面登顶 — 日常 `temp=0`（NVFP4 **`341.9`** / FP8 **`292.9`**）、超长文 `232K–245K`（**`355.9`** / **`289.7`**）、代码/文档编辑 `EDIT t=1.0`（**`651.8`** / **`566.8`**）、高命中（NVFP4 `B=32` **`10,660`** 整批 / **`12,108`** 峰值，FP8 `B=10` **`4,232`**）、数学/代码、FP8 `B=10` 非共享编码（**`1,204`**）、最快 Prefill（`27.8K–31.1K`）以及最大 NVFP4 纯显存 KV（`1.93M–2.10M`，无需主模型 MTP 权重）。
+> - **DMTP-FP8**：主打**单用户 `temp=1.0` 开放创意采样**时的首选（NVFP4 **`282.0`** / FP8 **`239.5 tok/s`**）。
+> - **优化版原生 MTP（`--spec-mode mtp`，免下载草稿权重）**：追求**免额外草稿权重 / FP8 最大纯显存 KV（`535K`）**及 **NVFP4 `B=32` 峰值非共享编码（`3,195 tok/s`）** 时的首选。
 
 ---
 
@@ -91,9 +93,9 @@ sglang-qwen4-check-env
 |---|---|---|---|
 | **Qwen4-35B-A3B-NVFP4**（主模型，推荐） | [RadixArk/Qwen4-35B-A3B-NVFP4](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-NVFP4) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 显存 `24.6 GB`，支持 `B=32`，GPU KV 达 `1.46M`（DMTP）/ `2.14M`（DFlash2） |
 | **Qwen4-35B-A3B-FP8**（主模型） | [Qwen/Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | 显存 `37.7 GB`，支持 `B=10`，`345K–554K` GPU / `1.38M–2.22M` HiCache |
-| **Qwen4-35B-A3B-DMTP-FP8**（草稿，**推荐**） | [yhfgyyf/Qwen4-35B-A3B-DMTP-FP8](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-DMTP-FP8) | [yhfgyyf/Qwen4-35B-A3B-DMTP-FP8](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-DMTP-FP8) | `520 MB`，Per-Channel MSE FP8，真实日常任务命中率最高（日常解码 **+9–18%**） |
+| **Qwen4-35B-A3B-Dflash2-FP8**（草稿，**`v2.7.0` 综合推荐**） | [yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | [yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | `534 MB`，**`v2.7.0` 全能第一**（日常 `t=0`、`232K–245K`、EDIT、高命中、数学、FP8 编码）且纯显存 KV 最大（NVFP4 `1.93M–2.10M`），不依赖主模型 MTP |
+| **Qwen4-35B-A3B-DMTP-FP8**（草稿，`t=1.0` 创意采样） | [yhfgyyf/Qwen4-35B-A3B-DMTP-FP8](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-DMTP-FP8) | [yhfgyyf/Qwen4-35B-A3B-DMTP-FP8](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-DMTP-FP8) | `520 MB`，Per-Channel MSE FP8，单路 `temp=1.0` 开放采样日常最快（NVFP4 `282.0` / FP8 `239.5`） |
 | **Qwen4-35B-A3B-dmtp**（原版 BF16 DMTP） | [piggyshen/Qwen4_35B_A3B_dmtp](https://modelscope.cn/models/piggyshen/Qwen4_35B_A3B_dmtp) | [Piggy12/Qwen4-35B-A3B-dmtp](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp) | `685 MB` 原版 BF16 DMTP 草稿 |
-| **Qwen4-35B-A3B-Dflash2-FP8**（旧版草稿） | [yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | [yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | `534 MB`，纯显存 KV 容量最大（NVFP4 `~2.14M`），不依赖主模型 MTP |
 
 ModelScope 一键下载：
 
@@ -102,11 +104,11 @@ pip install -U modelscope
 # 推荐下载 NVFP4 主模型（如需 FP8 改为 Qwen/Qwen4-35B-A3B-FP8）
 modelscope download --model RadixArk/Qwen4-35B-A3B-NVFP4 --local_dir ./models/Qwen4-35B-A3B-NVFP4
 
-# 推荐下载 DMTP-FP8 草稿模型（日常对话/代码/超长文提速最明显）
-modelscope download --model yhfgyyf/Qwen4-35B-A3B-DMTP-FP8 --local_dir ./models/Qwen4-35B-A3B-DMTP-FP8
-
-# 可选：下载旧版 DFlash2-FP8 草稿模型（追求最大纯显存 KV）
+# 推荐下载 DFlash2-FP8 草稿模型（v2.7.0 全能第一：Suffix + W=8 Tree + W=1 Auto-Bypass + 最大纯显存 KV）
 modelscope download --model yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8 --local_dir ./models/Qwen4-35B-A3B-Dflash2-FP8
+
+# 可选：下载 DMTP-FP8 草稿模型（单路 temp=1.0 开放创意采样最快）
+modelscope download --model yhfgyyf/Qwen4-35B-A3B-DMTP-FP8 --local_dir ./models/Qwen4-35B-A3B-DMTP-FP8
 ```
 
 ---
@@ -124,10 +126,10 @@ conda create -n qwen4 python=3.12 -y && conda activate qwen4
 pip install torch triton sglang-kernel transformers
 
 # 2. 安装最新版 FlashInfer (0.7.6.post1，自动拉取 nvidia-cutlass-dsl>=4.8.0 与 apache-tvm-ffi)
-pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.6.0/flashinfer_python-0.7.6.post1-py3-none-any.whl
+pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.7.0/flashinfer_python-0.7.6.post1-py3-none-any.whl
 
-# 3. 安装 Release 推理引擎 v2.6.0 whl（Python 3.12 + CUDA 13.0，内置 19 个预编译 SM89 .so + 自动 JIT 兜底）
-pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.6.0/sglang_qwen4_4090_cu130-2.6.0-cp312-cp312-linux_x86_64.whl
+# 3. 安装 Release 推理引擎 v2.7.0 whl（Python 3.12 + CUDA 13.0，内置 23 个预编译 SM89 .so + 自动 JIT 兜底）
+pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.7.0/sglang_qwen4_4090_cu130-2.7.0-cp312-cp312-linux_x86_64.whl
 ```
 
 ### 方式 B：从源码安装
@@ -140,7 +142,7 @@ pip install --no-build-isolation -e .
 sglang-qwen4-build-ext --into-pkg-lib
 ```
 
-运行环境、算力解锁、`FI-SM89-Opt` 及全部 **19 个 SM89 算子**检测：
+运行环境、算力解锁、`FI-SM89-Opt` 及全部 **23 个 SM89 算子**检测：
 
 ```bash
 sglang-qwen4-check-env
@@ -154,7 +156,28 @@ sglang-qwen4-check-env
 1. **自动识别主模型精度（`NVFP4` / `FP8`）**（可通过 `--quant-mode nvfp4|fp8` 手动指定）；
 2. **自动识别投机解码模式（`DMTP` / `DFlash2` / `Native MTP`）**（可通过 `--spec-mode dmtp|dflash2|mtp` 手动指定；省略 `--draft-model-path` 时自动启动零额外显存优化版原生 MTP `steps=3, topk=1, draft_tokens=4`）。
 
-### 模式 A：DMTP-FP8（单路日常对话 `temp=0` 与 `2K–128K` 问答最快）
+### 模式 A：DFlash2-FP8（`v2.7.0` 默认，全能第一：日常 `t=0`、超长文、EDIT、高命中、数学、FP8 编码与最大 KV）
+
+```bash
+# NVFP4 + DFlash2-FP8（B=32，0.89 下 1.93M / 0.91 下 ~2.10M 纯显存 KV；默认开启 Suffix + W=8 Tree + W=1 Auto-Bypass）
+sglang-qwen4-4090 \
+  --model-path ./models/Qwen4-35B-A3B-NVFP4 \
+  --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
+  --host 0.0.0.0 --port 30000
+
+# FP8 + DFlash2-FP8（B=10，0.925 下 468K GPU KV + 1.40M HiCache = 1.87M L1+L2；默认开启 v2.7.0 Suffix + Tree + W=1 Auto-Bypass）
+sglang-qwen4-4090 \
+  --model-path ./models/Qwen4-35B-A3B-FP8 \
+  --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
+  --host 0.0.0.0 --port 30000
+
+# 或通过启动脚本（自由替换 MODEL_PATH / DRAFT_MODEL_PATH）：
+MODEL_PATH=./models/Qwen4-35B-A3B-NVFP4 \
+DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-Dflash2-FP8 \
+PORT=30000 bash scripts/launch_server.sh
+```
+
+### 模式 B：DMTP-FP8（单路 `temp=1.0` 开放采样最快）
 
 ```bash
 # NVFP4 + DMTP-FP8（B=32，0.89 下 1.46M GPU KV；加 --hicache-ratio 1.5 可扩至 3.66M L1+L2）
@@ -167,27 +190,6 @@ sglang-qwen4-4090 \
 sglang-qwen4-4090 \
   --model-path ./models/Qwen4-35B-A3B-FP8 \
   --draft-model-path ./models/Qwen4-35B-A3B-DMTP-FP8 \
-  --host 0.0.0.0 --port 30000
-
-# 或通过启动脚本（自由替换 MODEL_PATH / DRAFT_MODEL_PATH）：
-MODEL_PATH=./models/Qwen4-35B-A3B-NVFP4 \
-DRAFT_MODEL_PATH=./models/Qwen4-35B-A3B-DMTP-FP8 \
-PORT=30000 bash scripts/launch_server.sh
-```
-
-### 模式 B：DFlash2-FP8（最大纯显存 KV、最快 Prefill 与高命中 / 数学 / 代码）
-
-```bash
-# NVFP4 + DFlash2-FP8（B=32，0.89 下 1.93M / 0.91 下 ~2.10M 纯显存 KV）
-sglang-qwen4-4090 \
-  --model-path ./models/Qwen4-35B-A3B-NVFP4 \
-  --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
-  --host 0.0.0.0 --port 30000
-
-# FP8 + DFlash2-FP8（B=10，0.93 下 509K GPU KV + 1.53M HiCache = 2.04M L1+L2；设 SGLANG_DMTP_DRAFT_W4_LM_HEAD=0 可达 554.6K GPU / 2.22M L1+L2）
-sglang-qwen4-4090 \
-  --model-path ./models/Qwen4-35B-A3B-FP8 \
-  --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
   --host 0.0.0.0 --port 30000
 ```
 

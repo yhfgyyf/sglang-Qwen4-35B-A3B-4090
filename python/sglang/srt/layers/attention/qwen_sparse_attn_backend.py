@@ -1175,7 +1175,16 @@ class QwenSparseAttnBackend(AttentionBackend):
             fa2_cu_seqlens_q=self._graph_cu_seqlens_q[: metadata_rows + 1],
             req_to_token=self.req_to_token,
         )
-        self._cuda_graph_metadata[(forward_mode, bs)] = metadata
+        _meta_key = (
+            (forward_mode, bs, 1)
+            if (
+                forward_mode.is_target_verify()
+                and spec_info is not None
+                and int(getattr(spec_info, "draft_token_num", 0) or 0) == 1
+            )
+            else (forward_mode, bs)
+        )
+        self._cuda_graph_metadata[_meta_key] = metadata
         self.forward_metadata = metadata
 
     def _replay_cuda_graph_metadata(
@@ -1190,7 +1199,16 @@ class QwenSparseAttnBackend(AttentionBackend):
         num_padding: int = 0,
     ) -> None:
         self._require_chain_speculation(forward_mode, spec_info)
-        metadata = self._cuda_graph_metadata[(forward_mode, bs)]
+        _meta_key = (
+            (forward_mode, bs, 1)
+            if (
+                forward_mode.is_target_verify()
+                and spec_info is not None
+                and int(getattr(spec_info, "draft_token_num", 0) or 0) == 1
+            )
+            else (forward_mode, bs)
+        )
+        metadata = self._cuda_graph_metadata[_meta_key]
         # Compressed addressing is arithmetic over req_to_token; pure reads below.
         if self._can_replay_with_gpu_kernels(metadata, seq_lens):
             self._replay_cuda_graph_metadata_gpu(
@@ -1324,6 +1342,28 @@ class QwenSparseAttnBackend(AttentionBackend):
             pool=pool,
             seq_offset=seq_offset,
         )
+        if mode == 1 and bs == 1 and num_rows == 8:
+            from sglang.srt.layers.sm89_qwen4_p5_helpers import (
+                get_qwen4_tree_state,
+                get_tree_ops_ext,
+            )
+
+            _ts_q = get_qwen4_tree_state()
+            if _ts_q is not None:
+                _ix = metadata.indexer_metadata
+                get_tree_ops_ext().tree_patch_qsa_metadata(
+                    _ts_q["active"],
+                    seq_lens.to(torch.int32),
+                    req_pool_indices.to(torch.int32),
+                    metadata.sequence_lengths,
+                    _ix.graph_prefix_lengths,
+                    _ix.graph_compressed_lengths,
+                    _ix.graph_write_locs,
+                    _ix.decode_logical_positions,
+                    _ix.pending_ring_slots,
+                    int(_ix.compress_ratio),
+                    int(pool.qsa_ring_size),
+                )
 
     def _update_qsa_cuda_graph_metadata(
         self, metadata: QSAIndexerMetadata, req_pool_indices: torch.Tensor
@@ -2563,16 +2603,19 @@ class QwenSparseAttnBackend(AttentionBackend):
                 and _qc.shape[2] == 256
                 and _qc.shape[1] == 16
             ):
-                from sglang.srt.layers.sm89_qwen4_p5_helpers import get_p7_ext
-                _p7 = get_p7_ext()
-                if _p7 is not None:
-                    if not getattr(_p7, "_logged_qsa_tc", False):
-                        _p7._logged_qsa_tc = True
-                        logger.info(
-                            "[SM89-P7] QSA NVFP4 TC Split-KV Decode active! q=%s n_gpu=%d",
-                            tuple(_qc.shape), int(n_gpu),
-                        )
-                    output = _p7.qsa_decode_nvfp4_tc_split(
+                from sglang.srt.layers.sm89_qwen4_p5_helpers import (
+                    get_p7_ext,
+                    get_p7_tree_ext,
+                    get_qwen4_tree_state,
+                )
+
+                _ts_q2 = (
+                    get_qwen4_tree_state()
+                    if (_qc.shape[0] == 8 and forward_batch.batch_size == 1)
+                    else None
+                )
+                if _ts_q2 is not None and get_p7_tree_ext() is not None:
+                    output = get_p7_tree_ext().qsa_decode_nvfp4_tc_split_tree(
                         _qc,
                         k_buffer,
                         kv_scales[0],
@@ -2589,8 +2632,38 @@ class QwenSparseAttnBackend(AttentionBackend):
                         hvs,
                         n_gpu,
                         0,
+                        _ts_q2["anc_mask"],
+                        _ts_q2["active"],
                     )
                     _p7_used = True
+                if not _p7_used:
+                    _p7 = get_p7_ext()
+                    if _p7 is not None:
+                        if not getattr(_p7, "_logged_qsa_tc", False):
+                            _p7._logged_qsa_tc = True
+                            logger.info(
+                                "[SM89-P7] QSA NVFP4 TC Split-KV Decode active! q=%s n_gpu=%d",
+                                tuple(_qc.shape), int(n_gpu),
+                            )
+                        output = _p7.qsa_decode_nvfp4_tc_split(
+                            _qc,
+                            k_buffer,
+                            kv_scales[0],
+                            v_buffer,
+                            kv_scales[1],
+                            rt_i32,
+                            rreq,
+                            tk_i32,
+                            sl_i32,
+                            float(layer.scaling),
+                            hkc,
+                            hks,
+                            hvc,
+                            hvs,
+                            n_gpu,
+                            0,
+                        )
+                        _p7_used = True
             if not _p7_used:
                 output = ext.qsa_decode_nvfp4(
                     _qc,

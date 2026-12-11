@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Optimized single RTX 4090 48GB launcher for Qwen4-35B-A3B (NVFP4 & FP8; DMTP / DFlash2 / Native MTP auto-detected)
-# Includes: 19 zero-spill SM89 CUDA extensions + DMTP-1..7 + Zero-VRAM Native MTP SM89 optimizations + FI-SM89-Opt GDN + ReplaySSM v8
+# Optimized single RTX 4090 48GB launcher for Qwen4-35B-A3B (NVFP4 & FP8; DFlash2 / DMTP / Native MTP auto-detected)
+# Includes: 23 zero-spill SM89 CUDA extensions (v2.7.0 GPU Suffix + W=8 Tree Verify + Static W=1 Auto-Bypass) + DMTP-1..7 + Zero-VRAM Native MTP + FI-SM89-Opt GDN + ReplaySSM v8
 set -euo pipefail
 
 MODEL_PATH="${MODEL_PATH:-/path/to/Qwen4-35B-A3B-NVFP4}"
@@ -69,11 +69,11 @@ if [[ "${IS_NVFP4}" == "1" ]]; then
   export SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT="${SGLANG_QWEN4_SM89_FUSED_SWIGLU_QUANT:-0}"
 else
   SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen4-35B-A3B-FP8}"
-  if [[ "${IS_DMTP}" == "1" ]]; then
+  if [[ "${IS_DMTP}" == "1" || "${IS_MTP}" == "1" ]]; then
     MEM_FRAC="${MEM_FRAC:-0.93}"
     DRAFT_KV_DTYPE="${DRAFT_KV_DTYPE:-fp8_e4m3}"
   else
-    MEM_FRAC="${MEM_FRAC:-0.93}"
+    MEM_FRAC="${MEM_FRAC:-0.925}"
     DRAFT_KV_DTYPE="${DRAFT_KV_DTYPE:-bfloat16}"
   fi
   MAX_REQS="${MAX_REQS:-10}"
@@ -124,6 +124,13 @@ else
   # v2.6.0 S4-a: W4 Group-32 + exact BF16 Top-64 rerank Draft lm_head for M<=192 (set =0 for +45K extra pure-VRAM KV)
   export SGLANG_DMTP_W4_LMHEAD="${SGLANG_DMTP_W4_LMHEAD:-1}"
   export SGLANG_DMTP_DRAFT_W4_LM_HEAD="${SGLANG_DMTP_DRAFT_W4_LM_HEAD:-1}"
+  # v2.7.0 lossless speculative breakthroughs (100% KL=0): GPU Suffix Mode 1A + SM89 W=8 Tree Verify + Static W=1 Zero-Sync Auto-Bypass
+  export SGLANG_QWEN4_SUFFIX_DRAFT="${SGLANG_QWEN4_SUFFIX_DRAFT:-1}"
+  export SGLANG_QWEN4_SUFFIX_MIN_MATCH="${SGLANG_QWEN4_SUFFIX_MIN_MATCH:-6}"
+  export SGLANG_QWEN4_TREE_VERIFY="${SGLANG_QWEN4_TREE_VERIFY:-1}"
+  export SGLANG_QWEN4_TREE_BETA="${SGLANG_QWEN4_TREE_BETA:-0.75}"
+  export SGLANG_QWEN4_AUTO_BYPASS="${SGLANG_QWEN4_AUTO_BYPASS:-1}"
+  export SGLANG_QWEN4_AUTO_BYPASS_MIN_BS="${SGLANG_QWEN4_AUTO_BYPASS_MIN_BS:-8}"
 fi
 
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
