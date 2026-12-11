@@ -1112,10 +1112,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
             _m, _n, _k = x.shape[0], layer.weight.shape[0], layer.weight.shape[1]
             _use_lt_v2 = False
             if _m <= 8:
-                _use_lt_v2 = (_n == 12288 and _k == 2048)
+                _use_lt_v2 = ((_n == 12288 or _n == 12352) and _k == 2048)
             elif _m <= 128:
                 _use_lt_v2 = (
-                    (_n == 12288 and _k == 2048)
+                    ((_n == 12288 or _n == 12352) and _k == 2048)
                     or (_n == 9216 and _k == 2048)
                     or (_n == 2048 and _k == 4096)
                     or (_n == 2048 and _k == 512)
@@ -1125,7 +1125,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 )
             elif _m <= 512:
                 _use_lt_v2 = (
-                    (_n == 12288 and _k == 2048)
+                    ((_n == 12288 or _n == 12352) and _k == 2048)
                     or (_n == 9216 and _k == 2048)
                     or (_n == 2048 and _k == 4096)
                     or (_n == 1024 and _k == 2048)

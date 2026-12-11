@@ -98,6 +98,7 @@ static const CachedPlan& get_plan(int64_t M, int64_t N, int64_t K) {
     constexpr uint32_t R_NONE = CUBLASLT_REDUCTION_SCHEME_NONE;
     constexpr uint32_t R_INPL = CUBLASLT_REDUCTION_SCHEME_INPLACE;
     constexpr uint32_t R_COMP = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+    constexpr uint32_t R_OUT  = CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE;
 
     std::vector<Candidate> cands;
 
@@ -105,10 +106,12 @@ static const CachedPlan& get_plan(int64_t M, int64_t N, int64_t K) {
     if (M <= 128) {
         if (M <= 8) {
             if (N == 12288 && K == 2048)      cands.push_back({21,  5, 19, 1, 0, R_NONE}); // 54.5us (927 GB/s)
+            else if (N == 12352 && K == 2048) cands.push_back({21, 11, 20, 1, 1, R_NONE}); // 54.86us (v2.6)
             else if (N == 2048 && K == 4096)  cands.push_back({21, 15, 18, 1, 0, R_NONE}); // 20.6us
             else if (N == 2048 && K == 512)   cands.push_back({ 6, 15, 18, 1, 0, R_NONE}); // 5.10us
         } else if (M <= 32) {
             if (N == 12288 && K == 2048)      cands.push_back({21, 11, 19, 1, 0, R_NONE}); // 54.7us (930+ GB/s)
+            else if (N == 12352 && K == 2048) cands.push_back({21, 11, 20, 1, 1, R_NONE}); // 54.92us (v2.6)
             else if (N == 9216 && K == 2048)  cands.push_back({21, 11, 19, 1, 0, R_NONE});
             else if (N == 2048 && K == 4096)  cands.push_back({21, 15, 18, 1, 0, R_NONE}); // 20.6us (1.16x, 0 splitKred)
             else if (N == 2048 && K == 512)   cands.push_back({21, 15, 12, 1, 0, R_NONE}); // 5.04us (1.35x)
@@ -117,21 +120,24 @@ static const CachedPlan& get_plan(int64_t M, int64_t N, int64_t K) {
         } else {
             // M in 33..128 (covers B=6 M=48, B=8 M=64, B=10 M=80!)
             if (N == 12288 && K == 2048)      cands.push_back({ 6, 15, 17, 1, 1, R_NONE}); // 57.7us (912 GB/s!)
+            else if (N == 12352 && K == 2048) cands.push_back({21, 18, 16, 1, 1, R_NONE}); // 56.88us (v2.6)
+            else if (N == 1024 && K == 2048)  cands.push_back({21, 15, 12, 4, 1, R_OUT});  // 8.89us (v2.6)
             else if (N == 9216 && K == 2048)  cands.push_back({21, 15, 25, 1, 0, R_NONE}); // 46.9us (0 splitKred, 0 atomic!)
             else if (N == 2048 && K == 4096)  cands.push_back({21, 15, 18, 1, 0, R_NONE}); // 22.4us (0 splitKred!)
-            else if (N == 2048 && K == 512)   cands.push_back({ 6, 15, 17, 1, 1, R_NONE}); // 6.21us (-0.57us/L, 0 splitKred!)
+            else if (N == 2048 && K == 512)   cands.push_back({21, 15, 12, 1, 0, R_NONE}); // 4.99us (v2.6, 0 splitKred!)
             else if (N == 6144 && K == 2048)  cands.push_back({ 6, 18, 16, 1, 1, R_NONE}); // 29.77us (1.11x!)
             else if (N == 4096 && K == 2048)  cands.push_back({21, 15, 12, 1, 0, R_NONE}); // 20.30us (1.02x)
             else if (N == 2048 && K == 2048)  cands.push_back({21, 15, 25, 1, 0, R_NONE}); // 11.76us (1.16x!)
             else if (N == 256 && K == 2048)   cands.push_back({21, 15, 12, 8, 0, R_COMP}); // router 6.29us
             else if (N == 640 && K == 2048)   cands.push_back({21, 17, 12, 8, 0, R_COMP}); // idx 8.64us
-            else if (N == 256 && K == 8192)   cands.push_back({21, 15, 25, 8, 0, R_COMP}); // hc_dn 10.45us
+            else if (N == 256 && K == 8192)   cands.push_back({21, 15, 12, 16, 0, R_OUT}); // hc_dn 8.84us (v2.6)
             else if (N >= 100000 && K == 2048)cands.push_back({ 6, 15, 17, 1, 1, R_NONE}); // lm_head 1118/1128us (940 GB/s!)
         }
     }
     // 2a. B=24 bucket M in 129..208 (e.g. M=168 draft, M=192 target)
     else if (M <= 208) {
         if (N == 12288 && K == 2048)          cands.push_back({21, 24,  9, 1, 0, R_NONE}); // 65.2us
+        else if (N == 12352 && K == 2048)     cands.push_back({21, 24,  9, 1, 1, R_NONE}); // 64.14us (v2.6)
         else if (N == 9216 && K == 2048)      cands.push_back({ 6, 18, 15, 1, 1, R_NONE}); // 47.4us (-1.72us/L, 888 GB/s!)
         else if (N == 2048 && K == 4096)      cands.push_back({ 6, 18, 16, 2, 0, R_INPL}); // 25.1us (0 splitKred!)
         else if (N == 1024 && K == 2048)      cands.push_back({21, 15, 18, 1, 0, R_NONE}); // 9.63us
@@ -145,14 +151,15 @@ static const CachedPlan& get_plan(int64_t M, int64_t N, int64_t K) {
     }
     // 2b. B=32 bucket M in 209..512 (e.g. M=224 draft, M=256 target)
     else if (M <= 512) {
-        if (N == 12288 && K == 2048)          cands.push_back({21, 24,  9, 1, 0, R_NONE}); // 65.5us (877 GB/s)
-        else if (N == 9216 && K == 2048)      cands.push_back({21, 23,  9, 1, 0, R_NONE}); // 58.0us (0 atomic, 0 splitKred!)
-        else if (N == 2048 && K == 4096)      cands.push_back({21, 20, 10, 4, 0, R_COMP}); // 28.2us
-        else if (N == 1024 && K == 2048)      cands.push_back({21, 15, 18, 1, 0, R_NONE}); // 10.8us
-        else if (N == 2048 && K == 512)       cands.push_back({21, 15, 18, 1, 0, R_NONE}); // 6.91us
+        if (N == 12288 && K == 2048)          cands.push_back({21, 24,  9, 1, 0, R_NONE}); // 64.0us (877 GB/s)
+        else if (N == 12352 && K == 2048)     cands.push_back({21, 24,  9, 1, 0, R_NONE}); // 64.24us vs 104.1us (1.62x! -1.20ms/step B=32!)
+        else if (N == 9216 && K == 2048)      cands.push_back({21, 24,  9, 1, 1, R_NONE}); // 57.0us (v2.6)
+        else if (N == 2048 && K == 4096)      cands.push_back({ 5, 20,  7, 4, 1, R_OUT});  // 26.9us (v2.6)
+        else if (N == 1024 && K == 2048)      cands.push_back({21, 15, 18, 1, 1, R_NONE}); // 10.0us (v2.6)
+        else if (N == 2048 && K == 512)       cands.push_back({21, 15, 12, 1, 0, R_NONE}); // 6.18us (v2.6)
         else if (N == 6144 && K == 2048)      cands.push_back({21, 20, 12, 1, 0, R_NONE}); // 35.2us
         else if (N == 2048 && K == 2048)      cands.push_back({ 6, 18, 16, 1, 0, R_NONE}); // 16.5us
-        else if (N == 256 && K == 8192)       cands.push_back({ 6, 18, 16, 8, 0, R_COMP}); // 12.5us
+        else if (N == 256 && K == 8192)       cands.push_back({ 6, 18, 12, 8, 1, R_COMP}); // 11.64us (v2.6)
         else if (N == 640 && K == 2048)       cands.push_back({21, 15, 18, 1, 0, R_NONE}); // 9.92us (-0.61us/L, 0 splitKred!)
         else if (N == 256 && K == 2048)       cands.push_back({21, 15, 25, 4, 0, R_COMP}); // 6.86us
         else if (N >= 100000 && K == 2048) {
@@ -164,10 +171,12 @@ static const CachedPlan& get_plan(int64_t M, int64_t N, int64_t K) {
     else {
         if (N == 256 && K == 8192) {
             if (M <= 1536) {
-                cands.push_back({ 5, 20,  7, 8, 0, R_COMP}); // HC_down_1K L2-hot: 25.0us (200us/8K!)
+                cands.push_back({ 6, 20, 15, 8, 0, R_COMP}); // HC_down_1K: 23.49us (v2.6)
+                cands.push_back({ 5, 20,  7, 8, 0, R_COMP});
                 cands.push_back({ 5, 20,  0, 8, 0, R_COMP});
             } else if (M <= 2560) {
-                cands.push_back({ 5, 20,  7, 4, 0, R_COMP}); // HC_down_2K L2-hot: 42.8us (171us/8K!)
+                cands.push_back({ 6, 20, 15, 4, 0, R_COMP}); // HC_down_2K: 38.61us (-1.33ms/chunk, v2.6)
+                cands.push_back({ 5, 20,  7, 4, 0, R_COMP});
                 cands.push_back({ 5, 20,  0, 4, 0, R_COMP});
             } else if (M >= 6144) {
                 cands.push_back({ 5, 20,  0, 2, 0, R_INPL}); // HC_down_8K: 174.9us (1.15x!)
@@ -176,6 +185,8 @@ static const CachedPlan& get_plan(int64_t M, int64_t N, int64_t K) {
                 cands.push_back({ 6, 20, 15, 2, 1, R_INPL}); // HC_down_4K: 71.9us (1.37x!)
                 cands.push_back({ 5, 20,  0, 2, 0, R_INPL});
             }
+        } else if (N == 12352 && K == 2048) {
+            cands.push_back({ 6, 24,  9, 1, 0, R_NONE}); // 1505us (v2.6)
         } else if (N == 640 && K == 2048) {
             cands.push_back({ 5, 20,  0, 2, 0, R_INPL});     // Idx_qk_8K: 93.6us (1.41x!)
             cands.push_back({21, 20, 11, 1, 0, R_NONE});

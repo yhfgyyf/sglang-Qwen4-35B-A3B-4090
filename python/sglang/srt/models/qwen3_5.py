@@ -15,6 +15,7 @@
 """Inference-only Qwen3.5 model and Qwen3.5 MoE model compatible with HuggingFace weights."""
 
 import logging
+import os
 from functools import lru_cache
 from typing import Iterable, Optional, Set, Tuple, Union
 
@@ -906,8 +907,21 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # the merged (m, 4120) GEMM is ~10% slower than the two separate GEMMs.
             and hidden_states.shape[0] <= 1024
         ):
-            fused_out = bf16_gemm_dispatch(
-                hidden_states, self._fused_in_proj_weight, None
+            _lt2_out = None
+            if (
+                os.environ.get("SGLANG_QWEN4_SM89_BF16_LT_V2", "0") == "1"
+                and hidden_states.shape[0] <= 512
+                and self._fused_in_proj_weight.shape[0] in (12288, 12352)
+                and self._fused_in_proj_weight.shape[1] == 2048
+            ):
+                from sglang.srt.layers.sm89_qwen4_p5_helpers import get_bf16_lt_v2_ext
+                _lt2 = get_bf16_lt_v2_ext()
+                if _lt2 is not None:
+                    _lt2_out = _lt2.bf16_lt_linear_v2(hidden_states, self._fused_in_proj_weight)
+            fused_out = (
+                _lt2_out
+                if _lt2_out is not None
+                else bf16_gemm_dispatch(hidden_states, self._fused_in_proj_weight, None)
             )
             return (
                 fused_out[:, : self._fused_in_proj_qkvz_width],
@@ -1066,7 +1080,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and use_strided_prefill_z
             and z is not None
             and z.dim() == 3
-            and getattr(self.norm, "activation", None) in ("silu", "swish")
+            and getattr(self.norm, "activation", None) in ("silu", "swish", "sigmoid")
             and getattr(self.norm, "norm_before_gate", True)
             and getattr(self.norm, "group_size", None) is None
             and getattr(self.norm, "bias", None) is None
@@ -1080,6 +1094,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 fused_norm_weight=self.norm.weight,
                 fused_norm_eps=float(self.norm.eps),
                 fused_norm_done=_fused_norm_done,
+                fused_norm_activation=getattr(self.norm, "activation", "silu"),
             )
         else:
             attn_result = self.attn(

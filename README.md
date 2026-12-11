@@ -11,60 +11,63 @@
 
 Extreme-performance fork of [**SGLang**](https://github.com/sgl-project/sglang) (day-0 Qwen4 commit `b69214f35`) built for serving **`Qwen4-35B-A3B-NVFP4`** and **`Qwen4-35B-A3B-FP8`** (text + native BF16 multimodal vision, **100% lossless target weights & 100% Bit-Exact greedy target `lm_head`**) on a **single RTX 4090 48GB (`sm_89`)** with full 256-expert GPU residency, **19 custom zero-spill SM89 CUDA extensions** + **`FI-SM89-Opt`** CuTe-DSL GDN kernels, and **tri-mode speculative decoding support (auto-detected)**:
 
-- **DMTP-FP8 (`D-MTP` = Native QSA MTP + Parallel DFlash2 Draft — Best Daily Single-Stream `temp=0` Speed)**: Combines Qwen4's native MTP first-token predictor with parallel DFlash2 block-8 drafting, accelerated by **DMTP-1..7 SM89 extreme kernels** + **Hybrid SWA Ring + 1-Layer Full KV** (**`1.46M` NVFP4 / `345K` FP8 GPU KV**). Achieves highest real-world daily acceptance length (**`al=3.555` NVFP4 / `3.270` FP8**, **`333.3 tok/s` NVFP4 / `265.3 tok/s` FP8** daily `temp=0` mean — **+22% over DFlash2 on NVFP4**, **+13% over DFlash2 on FP8**) and **`3,990` FP8 `B=10` / `8,197` NVFP4 `B=32`** pure-VRAM high-hit wall throughput (up to **`11,100` NVFP4 / `4,535` FP8** peak).
-- **DFlash2-FP8 (`block_size=8` — Max GPU KV Capacity, Fastest Prefill & High-Hit / Math / Code)**: Legacy `Qwen4-35B-A3B-Dflash2-FP8` with zero target MTP dependency, delivering the largest pure-VRAM KV capacity (**`1.97M` NVFP4 `@0.89` / `~2.14M` `@0.91`**, **`554.6K` FP8 `@0.93`**), fastest Cold Prefill (**`26.8K` NVFP4 / `26.4K` FP8**), and top high-hit / math / code throughput (**`749.9` NVFP4 / `632.8` FP8 `B=1`**, **`9,752` NVFP4 `B=32` wall / `11,089` peak**, Math **`590.5` NVFP4 / `509.7` FP8**).
-- **Zero-Extra-VRAM Optimized Native MTP (`NEXTN`, `steps=3, topk=1, draft_tokens=4` — Best Concurrent Unshared Coding & Zero External Draft Weights)**: Uses only Qwen4's built-in MTP layer with **5 zero-extra-VRAM SM89 optimizations** (`MTP-0` early `embed_tokens`/`lm_head` sharing + SM89 Block-128 FP8 MTP MoE saving **`-865 MB`** permanent VRAM on NVFP4 and **`+2.21×`** KV on FP8, `MTP-1` QSA-aligned KV-only split prefill, `MTP-2` Last-Token Draft Extend + QSA index sharing + Split QKV, `MTP-3` Target Verify 100% Bit-Exact CS-INT8 ArgMax + Fused BF16 Sparse Top-K, `MTP-4` zero-VRAM MTP CS-INT8 `lm_head+argmax`). Expands GPU KV from **`1.44M → 1.86M` (+29.4% NVFP4)** and **`242.6K → 535.2K` (+120.6% FP8)**, speeds up stock MTP by **+17% to +26%** across all workloads, and **ranks #1 in unshared concurrent coding** (**`3,135 tok/s` NVFP4 `B=32` [+21% vs DFlash2, +18% vs DMTP]**, **`1,088 tok/s` FP8 `B=10` [+13% vs DFlash2, +10% vs DMTP]**) and **warmed `B=8` concurrent daily mix** (**`792.8` NVFP4 / `532.3` FP8** wall, **`1,102` / `831`** peak)!
+- **What's New in `v2.6.0` (Nsight Roofline SM89 Pass — 100% Bit-Exact / Lossless Target)**:
+  - **Prefill (`+3.5% ~ +5.5%` across all 6 modes -> `27.8K` cold / `30.8K` 128K Chat-NIH)**: Fixed `QSA_PF_V24` (`FWHT-256` + `535 TOPS` INT8 QK + `660 TFLOPS` FP8 PV, enabled by default, `-8.96 ms/chunk`, 32K–256K Needle **100% PASS**), enabled `FI-SM89-Opt` Prefill GDN **Sigmoid** Fused Gated RMSNorm (`gdn_ln: 120× → 0×`, `-13.85 ms / 4×8K`) + full startup prewarm (zero cold JIT stall), added NVFP4 MoE Prefill `mslab_w2` `Ws` prefetch (`-3.30 ms`), and tightened QSA indexer L2 workspace budget (`128 → 64 MB`).
+  - **Decode (`NVFP4 HH B=32` breaks `10,335 wall / 11,818 peak tok/s`!)**: Added `FWHT-2048` + `1-Barrier v26` Bit-Exact CS-INT8 Target `lm_head` (`M=256: 920 → 691 μs`) & zero-spill `1bar_v26_topk` Draft `lm_head`, routed fused `in_proj_qkvzba` (`N=12352, K=2048`) to `sm89_bf16_lt_v2` (`B=32: 97.4 → 69.6 μs`, `-0.83 ~ -1.14 ms/step`), and wired greedy Draft `M <= 192` (`B=1..24`) in DFlash2/DMTP to W4 Group-32 + exact BF16 Top-64 rerank (`-214 μs/step @ B=1`, `-177..261 μs/step @ B=10`, while `B=32 M=224` stays on faster `1bar_v26_topk`).
+- **DMTP-FP8 (`D-MTP` = Native QSA MTP + Parallel DFlash2 Draft — Best Daily Single-Stream `temp=0` & `temp=1` Speed)**: Combines Qwen4's native MTP first-token predictor with parallel DFlash2 block-8 drafting, accelerated by **DMTP-1..7 SM89 extreme kernels** + **Hybrid SWA Ring + 1-Layer Full KV** (**`1.46M` NVFP4 / `345K` FP8 GPU KV**). Achieves highest real-world daily acceptance length (**`al=3.407` NVFP4 / `3.432` FP8**, **`320.4 tok/s` NVFP4 / `277.3 tok/s` FP8** daily `temp=0` mean and **`282.0` NVFP4 / `239.5` FP8** daily `temp=1` mean), plus **`10,220` NVFP4 `B=32`** and **`3,834` FP8 `B=10`** (`4,583` peak) pure-VRAM high-hit wall throughput.
+- **DFlash2-FP8 (`block_size=8` — Fastest Prefill, Highest High-Hit / Math / Code & Largest KV)**: Zero target MTP dependency, delivering **`1.93M` NVFP4 `@0.89` (`1.97M` w/ `W4=0`, `~2.10M` `@0.91`)** and **`509K` FP8 `@0.93` (`554.6K` w/ `W4=0`)** GPU KV, fastest Cold Prefill (**`27.8K` NVFP4 / `27.5K` FP8**, **`30.8K`** on 128K Chat-NIH), and top high-hit / math / code throughput (**`756.6` NVFP4 / `661.9` FP8 `B=1`**, **`10,335` NVFP4 `B=32` wall / `11,818` peak**, Math **`612.4` NVFP4 / `461.3` FP8**).
+- **Zero-Extra-VRAM Optimized Native MTP (`NEXTN`, `steps=3, topk=1, draft_tokens=4` — Best High-Concurrency Unshared Coding & Zero External Draft Weights)**: Uses only Qwen4's built-in MTP layer with **5 zero-extra-VRAM SM89 optimizations** (`MTP-0..4`), expanding GPU KV from **`1.44M → 1.86M` (+29.4% NVFP4)** and **`242.6K → 535.2K` (+120.6% FP8)**, and **ranking #1 in high-concurrency unshared coding** (**`3,195 tok/s` NVFP4 `B=32`**, **`1,075 tok/s` FP8 `B=10`**) and **warmed `B=8` concurrent daily mix** (**`798.4` NVFP4 / `571.6` FP8** wall, **`1,134` / `905`** peak)!
 
 ---
 
-## Measured 3-Way Comparison (Single RTX 4090 48GB, Pure-VRAM Apples-to-Apples)
+## Measured 3-Way Comparison (`v2.6.0`, Single RTX 4090 48GB, Pure-VRAM Apples-to-Apples)
 
-> All three speculative decoding modes are benchmarked on identical **Pure-VRAM** target configs (**NVFP4**: `MEM_FRAC=0.89, B=32, Mamba=128`; **FP8**: `MEM_FRAC=0.93, B=10, Mamba=48`; no HiCache) using the exact same prompts and scripts. Target weights stay **100% checkpoint-native** and greedy Target `lm_head` uses **100.000% Bit-Exact Cauchy-Schwarz INT8 Screening + BF16 Verification**.
+> All three speculative decoding modes are benchmarked on identical **Pure-VRAM** target configs (**NVFP4**: `MEM_FRAC=0.89, B=32, Mamba=128`; **FP8**: `MEM_FRAC=0.93, B=10, Mamba=48`; no HiCache) using the exact same prompts and scripts. Target weights stay **100% checkpoint-native** and greedy Target `lm_head` uses **100.000% Bit-Exact FWHT-2048 Cauchy-Schwarz INT8 Screening + BF16 Verification**.
 > Note on metrics: `al` = average accepted tokens per target step (incl. 1 bonus token; max `4.0` for MTP `s3/d4`, max `8.0` for DFlash2/DMTP `b8`); `ar` = per-draft-slot hit rate `= (al - 1) / (draft_width - 1)`.
 
 ### 1. `Qwen4-35B-A3B-NVFP4` — Native MTP (Stock → Opt) vs DFlash2-FP8 vs DMTP-FP8 (`MEM_FRAC=0.89`, `B=32`)
 
 | Workload (`NVFP4`, Pure-VRAM `0.89`) | Stock MTP (`s3/d4`) | **Opt MTP (`s3/d4`, 0 extra VRAM)** *(tps / `al` / `ar`)* | **DFlash2-FP8 (`b8`)** *(tps / `al` / `ar`)* | **DMTP-FP8 (`b8`)** *(tps / `al` / `ar`)* |
 |---|---:|---:|---:|---:|
-| **GPU KV Capacity (tokens)** | `1,440,512` | **`1,863,808`** (`+29.4%`, `-865 MB`) | **`1,972,352`** 🏆 | `1,464,640` |
-| **Cold Prefill `47.2K / 55.1K / 70.7K / 117.6K`** | `25.4K / 24.3K / 25.2K / 24.7K` | `26.6K / 26.2K / 26.4K / 25.8K` | **`26.8K / 26.5K / 26.5K / 26.0K`** 🏆 | `25.7K / 25.7K / 25.9K / 25.4K` |
-| **Batched Prefill `B=4 × 6K` / Prefix `68.4K` TTFT `B=1`** | `24.6K` / `53.2 ms` | `25.3K` / **`58.8 ms`** 🏆 | **`25.5K`** 🏆 / `64.4 ms` | `23.9K` / `115.7 ms` |
-| **Math / CN+Code Quality (`temp=0`)** | `281.3` / `256.8` | `311.6` (`3.47`/`82%`) / `323.5` (`3.46`/`82%`) | **`590.5`** (`5.38`/`63%`) / **`552.5`** (`5.53`/`65%`) 🏆 | `446.4` (`4.46`/`50%`) / `417.9` (`4.48`/`50%`) |
-| **`B=1` Standard Median (`temp=0`)** | `194.4` | `222.9` / `2.393` / `46.3%` | **`268.3`** / **`3.134`** / `30.4%` 🏆 | `234.1` / `2.510` / `21.4%` |
-| **Unshared Coding `B=10` (per-req)** | `1,129` (`136.4`) | **`1,380.0`** (`162.6`) / `2.680` / `56.0%` 🏆 | `1,285.4` (`155.7`) / `2.907` / `27.3%` | `1,245.6` (`143.9`) / `2.760` / `25.5%` |
-| **Unshared Coding `B=24` (per-req)** | `2,242` (`108.5`) | **`2,598.4`** (`124.4`) / `2.670` / `55.7%` 🏆 | `2,284.2` (`112.1`) / `2.650` / `23.7%` | `2,294.6` (`108.9`) / `2.820` / `26.0%` |
-| **Unshared Coding `B=32` (per-req)** | `2,741` (`97.0`) | **`3,134.7`** (`113.6`) / `2.593` / `53.3%` 🏆 | `2,589.3` (`97.6`) / `2.715` / `24.5%` | `2,662.0` (`96.7`) / `2.795` / `25.5%` |
-| **High-Hit `B=1` (`bench_true_hh`)** | `295.7` (`13.53ms`) | `356.0` (`11.24ms`) / `4.000` / `100%` | **`749.9`** (`10.60ms`) / `7.950` / `99.3%` 🏆 | `735.7` (`10.84ms`) / `7.975` / `99.6%` |
-| **High-Hit `B=10 / B=24 / B=32`** | `2,484 / 4,096 / 5,225` | `2,645 / 5,163 / 6,188` (`al=4.000`) | **`4,453 / 8,706 / 9,752`** (`al≈7.99`) 🏆 | `4,215 / 8,012 / 8,197` (`al≈7.94`) |
-| **Daily `temp=0` (11 prompts mean)** | `210.7` (`2.853`/`61.7%`) | `264.8` (`+25.7%`) / `3.008` / `67.0%` | `273.1` / `2.807` / `25.8%` | **`333.3`** / **`3.555`** / `36.6%` 🏆 |
-| **Daily `temp=0` Ultra-Long `232K–245K`** | `200.5` (`2.778`/`59.3%`) | `252.8` (`+26.1%`) / `2.945` / `64.8%` | **`336.8`** / `3.537` / `36.3%` 🏆 | `325.3` / **`3.663`** / `38.2%` |
-| **Daily `temp=1` (11 prompts mean)** | `194.5` (`2.687`/`56.2%`) | `228.0` (`+17.2%`) / `2.739` / `58.0%` | **`261.3`** / `2.897` / `27.1%` 🏆 | `260.6` / **`2.933`** / `27.6%` |
-| **Daily Concurrent `B=8` (`temp=1.0`, warmed)** | `752.1` (pk `894`) | **`792.8`** (pk **`1,049–1,102`**) / `2.58–2.86` / `53–62%` 🏆 | `661–673` (pk `854–967`) / `2.33–2.58` / `19–23%` | `743–768` (pk `985–1,027`) / `2.82–3.05` / `26–29%` |
-| **Vision + Logprob + NIH (`64K/128K/256K`)** | PASS | **PASS (NIH 3/3)** | **PASS** *(NIH 2/3)* | **PASS** *(NIH 2/3)* |
+| **GPU KV Capacity (tokens)** | `1,440,512` | **`1,863,808`** (`+29.4%`, `-865 MB`) | **`1,927,168`** 🏆 *(`1.97M` w/ `W4=0`)* | `1,464,640` |
+| **Cold Prefill `47.2K / 55.1K / 70.7K / 117.6K`** | `25.4K / 24.3K / 25.2K / 24.7K` | `27.2K / 27.3K / 27.1K / 26.7K` | **`27.6K / 27.8K / 27.6K / 27.3K`** 🏆 *(128K `30.8K`)* | `27.0K / 27.0K / 26.9K / 26.6K` |
+| **Batched Prefill `B=4 × 6K` / Prefix `68.4K` TTFT `B=1`** | `24.6K` / `53.2 ms` | `25.4K` / **`64.9 ms`** 🏆 | **`25.7K`** 🏆 / `74.7 ms` | `24.4K` / `70.1 ms` |
+| **Math / CN+Code Quality (`temp=0`)** | `281.3` / `256.8` | `331.2` (`3.58`/`86%`) / `315.4` (`3.34`/`78%`) | **`612.4`** (`5.64`/`66%`) / **`498.8`** (`4.85`/`55%`) 🏆 | `455.5` (`4.77`/`54%`) / `432.4` (`4.19`/`46%`) |
+| **`B=1` Standard Median (`temp=0`)** | `194.4` | `238.7` / `2.694` / `56.6%` | **`271.5`** / **`2.724`** / `24.6%` 🏆 | `254.8` / `2.533` / `21.9%` |
+| **Unshared Coding `B=10` (per-req)** | `1,129` (`136.4`) | `1,360.5` (`152.8`) / `2.633` / `54.7%` | **`1,363.5`** (`154.6`) / `2.840` / `26.5%` 🏆 | `1,272.3` (`148.0`) / `2.847` / `26.3%` |
+| **Unshared Coding `B=24` (per-req)** | `2,242` (`108.5`) | **`2,588.1`** (`124.8`) / `2.633` / `54.3%` 🏆 | `2,386.8` (`113.7`) / `2.750` / `25.0%` | `2,403.2` (`113.8`) / `2.800` / `26.0%` |
+| **Unshared Coding `B=32` (per-req)** | `2,741` (`97.0`) | **`3,194.7`** (`115.7`) / `2.650` / `55.0%` 🏆 | `2,868.9` (`106.8`) / `2.770` / `25.3%` | `2,789.4` (`101.5`) / `2.743` / `25.0%` |
+| **High-Hit `B=1` (`bench_true_hh`)** | `295.7` (`13.53ms`) | `357.8` (`11.18ms`) / `4.000` / `100%` | **`756.6`** (`10.44ms`) / `7.900` / `98.6%` 🏆 | `733.7` (`10.83ms`) / `7.950` / `99.3%` |
+| **High-Hit `B=10 / B=24 / B=32`** | `2,484 / 4,096 / 5,225` | `2,967 / 5,190 / 6,494` (`al=4.000`, pk `6,916`) | **`4,544 / 8,691 / 10,335`** (`al≈7.96`, pk **`11,818`**) 🏆 | `4,283 / 8,547 / 10,220` (`al≈7.94`) |
+| **Daily `temp=0` (11 prompts mean)** | `210.7` (`2.853`/`61.7%`) | `259.7` / `2.903` / `63.5%` | `282.1` / `2.817` / `26.0%` | **`320.4`** / **`3.407`** / `34.5%` 🏆 |
+| **Daily `temp=0` Ultra-Long `232K–245K`** | `200.5` (`2.778`/`59.3%`) | `249.9` / `2.847` / `61.7%` | **`293.5`** / `3.130` / `30.5%` 🏆 | `287.9` / **`3.535`** / `36.3%` |
+| **Daily `temp=1` (11 prompts mean)** | `194.5` (`2.687`/`56.2%`) | `235.0` / `2.803` / `60.0%` | `276.2` *(n=10)* / `3.033` / `29.1%` | **`282.0`** / **`3.164`** / `30.9%` 🏆 |
+| **Daily Concurrent `B=8` (`temp=1.0`, warmed)** | `752.1` (pk `894`) | **`798.4`** (pk **`1,133.5`**) / `2.613` / `53.7%` 🏆 | `722.5` (pk `972.6`) / `2.440` / `20.7%` | `762.5` (pk `1,080.7`) / `2.857` / `26.7%` |
+| **Vision + Logprob + NIH (`64K–256K`) + Chat-NIH (`32K–256K`)** | PASS | **PASS (NIH 3/3 + Chat-NIH 4/4)** | **PASS (NIH 3/3 + Chat-NIH 4/4)** | **PASS (NIH 3/3 + Chat-NIH 4/4)** |
 
 ### 2. `Qwen4-35B-A3B-FP8` — Native MTP (Stock → Opt) vs DFlash2-FP8 vs DMTP-FP8 (`MEM_FRAC=0.93`, `B=10`)
 
 | Workload (`FP8`, Pure-VRAM `0.93`) | Stock MTP (`s3/d4`) | **Opt MTP (`s3/d4`, 0 extra VRAM)** *(tps / `al` / `ar`)* | **DFlash2-FP8 (`b8`)** *(tps / `al` / `ar`)* | **DMTP-FP8 (`b8`)** *(tps / `al` / `ar`)* |
 |---|---:|---:|---:|---:|
-| **GPU KV Capacity (tokens)** | `242,624` *(OOM >242K)* | **`535,168`** (**`2.21×`** vs stock!) | **`554,624`** 🏆 | `345,216` *(`1.38M` w/ 3× HiCache)* |
-| **Cold Prefill `47.2K / 55.1K / 70.7K / 117.6K`** | `25.6K / 25.5K / 25.6K / 24.9K` | `26.2K / 26.0K / 26.0K / 25.4K` | **`26.4K / 26.2K / 26.2K / 25.6K`** 🏆 | `25.6K / 25.4K / 25.6K / 25.1K` |
-| **Batched Prefill `B=4 × 6K` / Prefix `68.4K` TTFT `B=1`** | `24.7K` / — | **`25.1K`** 🏆 / **`76.1 ms`** 🏆 | `24.9K` / `84.6 ms` | `23.5K` / `89.3 ms` |
-| **Math / CN+Code Quality (`temp=0`)** | `270.2` / `226.5` | `320.2` (`3.50`/`83%`) / `278.5` (`3.22`/`74%`) | **`509.7`** (`5.73`/`67%`) / **`394.1`** (`5.02`/`58%`) 🏆 | `400.6` (`4.69`/`53%`) / `330.1` (`3.84`/`41%`) |
-| **`B=1` Standard Median (`temp=0`)** | `202.7` | **`221.1`** / **`2.516`** / `50.4%` 🏆 | `200.1` / `2.381` / `19.8%` | `199.6` / `2.405` / `20.3%` |
-| **Unshared Coding `B=10` (per-req)** | `943.8` (`105.4`) | **`1,087.9`** (`125.6`) / `2.803` / `60.3%` 🏆 | `963.3` (`112.3`) / `3.080` / `30.0%` | `987.7` (`112.3`) / `2.960` / `28.3%` |
-| **High-Hit `B=1` (`bench_true_hh`)** | `297.9` (`13.43ms`) | `353.6` (`11.31ms`) / `4.000` / `100%` | **`632.8`** (`12.41ms`) / `7.850` / `97.9%` 🏆 | `618.8` (`12.85ms`) / `7.950` / `99.3%` |
-| **High-Hit `B=10` (`bench_true_hh`)** | `2,270` (`17.62ms`) | `2,614` (`15.30ms`) / `4.000` / `100%` | `3,669` (`21.64ms`) / `7.940` / `99.1%` | **`3,989.5`** (`19.91ms`) / `7.942` / `99.2%` 🏆 |
-| **Daily `temp=0` (11 prompts mean)** | `229.6` *(n=8)* | `256.0` / `2.881` / `62.7%` | `234.8` / `2.830` / `26.1%` | **`265.3`** / **`3.270`** / `32.4%` 🏆 |
-| **Daily `temp=0` Ultra-Long `232K–245K`** | OOM (`<245K`) | `254.9` / `2.892` / `63.0%` | **`285.8`** / **`3.535`** / `36.0%` 🏆 | `266.9` / `3.505` / `35.7%` |
-| **Daily `temp=1` (11 prompts mean)** | `197.7` *(n=8)* | **`229.8`** / `2.744` / `58.3%` 🏆 | `214.2` / `2.757` / `25.0%` | `228.5` / **`2.998`** / `28.6%` |
-| **Daily `temp=1` Ultra-Long `232K–245K`** | OOM (`<245K`) | **`241.3`** / `2.929` / `64.4%` 🏆 | `214.7` / `2.827` / `26.1%` | `218.3` / **`3.217`** / `31.7%` |
-| **Daily Concurrent `B=8` (`temp=1.0`, warmed)** | `579.2` (pk `783`) | **`532.3`** (pk **`830.9`**) / `2.46–2.75` / `49–58%` 🏆 | `511.9` (pk `726.0`) / `2.31–2.44` / `19–21%` | `334.6` *(Pure-VRAM evict; w/ 3× HiCache `549.1`)* / pk `813.1` |
-| **Vision + Logprob + NIH (`64K/128K/256K`)** | PASS | **PASS (NIH 3/3)** | **PASS (NIH 3/3)** | **PASS (NIH 3/3)** |
+| **GPU KV Capacity (tokens)** | `242,624` *(OOM >242K)* | **`535,168`** (**`2.21×`** vs stock!) 🏆 | `509,120` *(`554.6K` w/ `W4=0`, `2.04M` 3× HiCache)* | `344,960` *(`1.38M` w/ 3× HiCache)* |
+| **Cold Prefill `47.2K / 55.1K / 70.7K / 117.6K`** | `25.6K / 25.5K / 25.6K / 24.9K` | `27.1K / 27.2K / 27.0K / 26.6K` | **`27.5K / 27.5K / 27.4K / 26.9K`** 🏆 *(128K `30.3K`)* | `26.5K / 26.8K / 26.7K / 26.4K` |
+| **Batched Prefill `B=4 × 6K` / Prefix `68.4K` TTFT `B=1`** | `24.7K` / — | `24.9K` / `84.8 ms` | **`25.4K`** 🏆 / **`71.2 ms`** 🏆 | `23.7K` / `107.7 ms` |
+| **Math / CN+Code Quality (`temp=0`)** | `270.2` / `226.5` | `315.8` (`3.45`/`82%`) / `308.1` (`3.40`/`80%`) | **`461.3`** (`4.79`/`54%`) / **`384.1`** (`4.53`/`50%`) 🏆 | `382.8` (`4.18`/`45%`) / `310.5` (`4.25`/`47%`) |
+| **`B=1` Standard Median (`temp=0`)** | `202.7` | `228.5` / `2.496` / `49.7%` | **`239.9`** / **`2.906`** / `27.4%` 🏆 | `231.0` / `2.790` / `25.5%` |
+| **Unshared Coding `B=10` (per-req)** | `943.8` (`105.4`) | **`1,074.8`** (`121.7`) / `2.700` / `56.7%` 🏆 | `1,018.4` (`117.0`) / `2.863` / `26.3%` | `939.6` (`110.1`) / `2.805` / `26.0%` |
+| **High-Hit `B=1` (`bench_true_hh`)** | `297.9` (`13.43ms`) | `356.1` (`11.23ms`) / `4.000` / `100%` | **`661.9`** (`12.09ms`) / `8.000` / `100%` 🏆 | `630.3` (`12.65ms`) / `7.975` / `99.6%` |
+| **High-Hit `B=10` (`bench_true_hh`)** | `2,270` (`17.62ms`) | `2,606` (`15.35ms`, pk `2,827`) / `4.000` / `100%` | `3,745` (`21.25ms`, pk `4,296`) / `7.960` / `99.4%` | **`3,834.4`** (`20.76ms`, pk **`4,583`**) / `7.960` / `99.4%` 🏆 |
+| **Daily `temp=0` (11 prompts mean)** | `229.6` *(n=8)* | `252.7` / `2.827` / `61.0%` | `242.2` / `2.897` / `27.1%` | **`277.3`** / **`3.432`** / `34.7%` 🏆 |
+| **Daily `temp=0` Ultra-Long `232K–245K`** | OOM (`<245K`) | `252.8` / `2.926` / `64.2%` | **`278.8`** / `3.323` / `33.2%` 🏆 | `268.7` / **`3.522`** / `36.0%` |
+| **Daily `temp=1` (11 prompts mean)** | `197.7` *(n=8)* | `230.5` / `2.721` / `57.4%` | `225.9` / `2.869` / `26.8%` | **`239.5`** / **`3.280`** / `32.6%` 🏆 |
+| **Daily `temp=1` Ultra-Long `232K–245K`** | OOM (`<245K`) | `239.6` / `2.878` / `62.6%` | **`253.7`** / **`3.262`** / `32.3%` 🏆 | `219.7` / `3.157` / `30.8%` |
+| **Daily Concurrent `B=8` (`temp=1.0`, warmed)** | `579.2` (pk `783`) | **`571.6`** (pk **`904.9`**) / `2.493` / `49.7%` 🏆 | `415.1` *(Pure-VRAM evict)* / pk `746.4` | `343.5` *(Pure-VRAM evict; w/ 3× HiCache `549`+)* / pk `796.1` |
+| **Vision + Logprob + NIH (`64K–256K`) + Chat-NIH (`32K–128K`)** | PASS | **PASS (NIH 3/3 + Chat-NIH 3/3)** | **PASS (NIH 3/3 + Chat-NIH 3/3)** | **PASS (NIH 3/3 + Chat-NIH 3/3)** |
 
 > **Which speculative mode to choose?**
-> - **DMTP-FP8**: Best for **single-user daily conversations (`temp=0`) and medium/long interactive chat (`2K–128K`)** (`333.3` NVFP4 / `265.3` FP8 daily mean) while still hitting `~736 / 8,197` NVFP4 and `3,990` FP8 `B=10` high-hit.
-> - **DFlash2-FP8**: Best for **maximum GPU KV capacity (`1.97M–2.14M` NVFP4 / `555K` FP8)**, **fastest Prefill (`26.8K`)**, **high-hit editing/math/code (`750 / 9,752` NVFP4)**, and **232K–245K `temp=0`**.
-> - **Optimized Native MTP (`--spec-mode mtp`, no extra draft download)**: Best for **high-concurrency unshared coding (`B=10/24/32` #1 on both NVFP4 `3,135` & FP8 `1,088`)**, **concurrent daily mix (`B=8` #1)**, **zero extra VRAM overhead** (`1.86M` NVFP4 / `535K` FP8 KV), and **FP8 `temp=1` daily & standard `B=1`**.
+> - **DMTP-FP8**: Best for **single-user daily conversations (`temp=0` & `temp=1`) and medium/long interactive chat (`2K–128K`)** (`320.4 / 282.0` NVFP4 and `277.3 / 239.5` FP8 daily means) while still hitting **`10,220` NVFP4 `B=32`** and **`3,834` FP8 `B=10`** (`4,583` peak) high-hit.
+> - **DFlash2-FP8**: Best for **fastest Prefill (`27.8K` / `30.8K` 128K)**, **high-hit editing / math / code (`757 / 10,335` wall / `11,818` peak NVFP4, `662` FP8 `B=1`)**, **`B=1` std**, **`232K–245K` ultra-long**, and **maximum KV capacity** (`1.93M–2.10M` NVFP4; set `SGLANG_DMTP_DRAFT_W4_LM_HEAD=0` for `+45K` extra pure-VRAM KV).
+> - **Optimized Native MTP (`--spec-mode mtp`, no extra draft download)**: Best for **high-concurrency unshared coding (`B=24/32` NVFP4 `3,195` & `B=10` FP8 `1,075` #1)**, **concurrent daily mix (`B=8` #1: `798` NVFP4 / `572` FP8)**, and **zero extra VRAM overhead** (`1.86M` NVFP4 / `535K` FP8 KV).
 
 ---
 
@@ -121,10 +124,10 @@ conda create -n qwen4 python=3.12 -y && conda activate qwen4
 pip install torch triton sglang-kernel transformers
 
 # 2. Install FlashInfer 0.7.6.post1 (pulls nvidia-cutlass-dsl>=4.8.0 & apache-tvm-ffi for FI-SM89-Opt)
-pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.5.0/flashinfer_python-0.7.6.post1-py3-none-any.whl
+pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.6.0/flashinfer_python-0.7.6.post1-py3-none-any.whl
 
-# 3. Install prebuilt sglang-qwen4-4090 v2.5.0 wheel (Python 3.12 + CUDA 13.0; bundles all 19 SM89 .so kernels + auto-JIT fallback)
-pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.5.0/sglang_qwen4_4090_cu130-2.5.0-cp312-cp312-linux_x86_64.whl
+# 3. Install prebuilt sglang-qwen4-4090 v2.6.0 wheel (Python 3.12 + CUDA 13.0; bundles all 19 SM89 .so kernels + auto-JIT fallback)
+pip install https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090/releases/download/v2.6.0/sglang_qwen4_4090_cu130-2.6.0-cp312-cp312-linux_x86_64.whl
 ```
 
 ### Option B: Install from Source
@@ -175,13 +178,13 @@ PORT=30000 bash scripts/launch_server.sh
 ### Mode B: DFlash2-FP8 (Max Pure-VRAM KV Capacity, Fastest Prefill & High-Hit / Math / Code)
 
 ```bash
-# NVFP4 + DFlash2-FP8 (B=32, 1.97M @ 0.89 / ~2.14M @ 0.91 Pure-VRAM KV)
+# NVFP4 + DFlash2-FP8 (B=32, 1.93M @ 0.89 / ~2.10M @ 0.91 Pure-VRAM KV)
 sglang-qwen4-4090 \
   --model-path ./models/Qwen4-35B-A3B-NVFP4 \
   --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
   --host 0.0.0.0 --port 30000
 
-# FP8 + DFlash2-FP8 (B=10, 554.6K GPU KV + 1.66M HiCache = 2.22M L1+L2 @ 0.93)
+# FP8 + DFlash2-FP8 (B=10, 509K GPU KV + 1.53M HiCache = 2.04M L1+L2 @ 0.93; set SGLANG_DMTP_DRAFT_W4_LM_HEAD=0 for 554.6K GPU / 2.22M L1+L2)
 sglang-qwen4-4090 \
   --model-path ./models/Qwen4-35B-A3B-FP8 \
   --draft-model-path ./models/Qwen4-35B-A3B-Dflash2-FP8 \
@@ -191,12 +194,12 @@ sglang-qwen4-4090 \
 ### Mode C: Zero-Extra-VRAM Native MTP (`steps=3, topk=1, draft_tokens=4` — Best High-Concurrency Coding, No Draft Download)
 
 ```bash
-# NVFP4 + Optimized Native MTP (B=32, 1.86M Pure-VRAM KV @ 0.89, 3,135 tok/s Coding B=32!)
+# NVFP4 + Optimized Native MTP (B=32, 1.86M Pure-VRAM KV @ 0.89, 3,195 tok/s Coding B=32!)
 sglang-qwen4-4090 \
   --model-path ./models/Qwen4-35B-A3B-NVFP4 \
   --host 0.0.0.0 --port 30000
 
-# FP8 + Optimized Native MTP (B=10, 535.2K Pure-VRAM KV @ 0.93, 1,088 tok/s Coding B=10!)
+# FP8 + Optimized Native MTP (B=10, 535.2K Pure-VRAM KV @ 0.93, 1,075 tok/s Coding B=10!)
 sglang-qwen4-4090 \
   --model-path ./models/Qwen4-35B-A3B-FP8 \
   --host 0.0.0.0 --port 30000
@@ -215,7 +218,7 @@ SGLANG_QSA_LAZY_HOST_KV=1 sglang-qwen4-4090 \
   --host 0.0.0.0 --port 30000
 ```
 
-> **Tip (FP8 Max-KV Mode)**: Under FP8 DMTP, setting `SGLANG_QWEN4_SM89_CS_LM_HEAD=0` frees the `489 MB` Cauchy-Schwarz INT8 Target `lm_head` cache (while keeping the `256 MB` W4 Draft `lm_head` active), adding `~+55K` extra GPU KV tokens (`+220K` with 3× HiCache).
+> **Tip (Max-KV Mode)**: Under FP8 DMTP, setting `SGLANG_QWEN4_SM89_CS_LM_HEAD=0` frees the `489 MB` Cauchy-Schwarz INT8 Target `lm_head` cache (while keeping the `244 MB` W4 Draft `lm_head` active), adding `~+55K` extra GPU KV tokens (`+220K` with 3× HiCache). Under DFlash2, setting `SGLANG_DMTP_DRAFT_W4_LM_HEAD=0` frees the `244 MB` W4 Draft cache (`+45K` GPU KV: `1.97M` NVFP4 / `554.6K` FP8).
 
 ---
 

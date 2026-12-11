@@ -229,6 +229,7 @@ def _vec_norm_smem_z(
     tmp_out, sz_tile, output, s_inv, s_nw,
     tmp_off, out_off, inv_off,
     out_stride_t: cutlass.Constexpr, bdv: cutlass.Constexpr, lane,
+    use_sigmoid: cutlass.Constexpr = False,
 ):
     dtype = tmp_out.element_type
     atom = cute.make_copy_atom(
@@ -267,11 +268,12 @@ def _vec_norm_smem_z(
         for j in cutlass.range_constexpr(8):
             ov = cutlass.Float32(r_o[j])
             zv = cutlass.Float32(r_z[j])
-            silu_z = zv * _rcp_approx(
+            sig_z = _rcp_approx(
                 cutlass.Float32(1.0)
                 + cute.math.exp2(-zv * cutlass.Float32(1.44269504), fastmath=True)
             )
-            r_o[j] = dtype(ov * inv_r * r_nw[j] * silu_z)
+            gate_z = sig_z if cutlass.const_expr(use_sigmoid) else (zv * sig_z)
+            r_o[j] = dtype(ov * inv_r * r_nw[j] * gate_z)
         cute.copy(copy, r_o, thr.partition_D(o_dst))
 
 
@@ -297,6 +299,7 @@ class FusedForward32PoolGatedNorm(KeyedCompileMixin):
         b_dtype,
         nw_dtype,
         do_l2norm=False,
+        use_sigmoid=False,
     ):
         self.dtype = dtype
         self.hk = hk
@@ -318,7 +321,8 @@ class FusedForward32PoolGatedNorm(KeyedCompileMixin):
         self.b_dtype = b_dtype
         self.nw_dtype = nw_dtype
         self.do_l2norm = bool(do_l2norm)
-        self._v24_5_ver = 1
+        self.use_sigmoid = bool(use_sigmoid)
+        self._v24_5_ver = 3
         self.manual_cache_key(
             "_v24_5_ver",
             "dtype",
@@ -338,6 +342,7 @@ class FusedForward32PoolGatedNorm(KeyedCompileMixin):
             "b_dtype",
             "nw_dtype",
             "do_l2norm",
+            "use_sigmoid",
         )
 
     @cute.jit
@@ -507,6 +512,7 @@ class FusedForward32PoolGatedNorm(KeyedCompileMixin):
                         self.heads * 128,
                         bdv,
                         lane,
+                        self.use_sigmoid,
                     )
                     if fc == sb_k - 1:
                         _sync(barrier_id=14, number_of_threads=128)
@@ -593,6 +599,7 @@ class FusedForward32PoolGatedNorm(KeyedCompileMixin):
                         self.heads * 128,
                         bdv,
                         lane,
+                        self.use_sigmoid,
                     )
                 else:
                     for j in cutlass.range_constexpr((32 * bdv) // 128):
@@ -608,13 +615,14 @@ class FusedForward32PoolGatedNorm(KeyedCompileMixin):
                                     + cutlass.Int64(head * 128 + vb * bdv + cc)
                                 ]
                             )
-                            silu_z = zv * _rcp_approx(
+                            sig_z = _rcp_approx(
                                 cutlass.Float32(1.0)
                                 + cute.math.exp2(-zv * cutlass.Float32(1.44269504), fastmath=True)
                             )
+                            gate_z = sig_z if cutlass.const_expr(self.use_sigmoid) else (zv * sig_z)
                             output[
                                 cutlass.Int64(((ftok + rr) * self.heads + head) * 128 + vb * bdv + cc)
-                            ] = self.dtype(ov * s_inv[fc * 32 + rr] * s_nw[cc] * silu_z)
+                            ] = self.dtype(ov * s_inv[fc * 32 + rr] * s_nw[cc] * gate_z)
                 if has_nxt_async:
                     cute.arch.cp_async_wait_group(0)
                 if fc == sb_k - 1 or fchunk == count - 1:
@@ -845,6 +853,7 @@ def fused_forward_pool_gated_norm(
     state_v_first: bool = True,
     inplace_update: bool = True,
     do_l2norm: bool = False,
+    use_sigmoid: bool = False,
 ):
     import cuda.bindings.driver as driver
 
@@ -897,6 +906,7 @@ def fused_forward_pool_gated_norm(
         b.dtype,
         nw_dtype,
         bool(do_l2norm),
+        bool(use_sigmoid),
     )
     sc = float(scale if scale is not None else 128.0 ** -0.5)
     eps_f = float(eps)

@@ -174,6 +174,7 @@ def sm89_fi_gdn_prefill(
     fused_norm_weight: Optional[torch.Tensor] = None,
     fused_norm_eps: float = 1e-6,
     fused_norm_done: Optional[list] = None,
+    fused_norm_activation: str = "silu",
 ) -> torch.Tensor:
     """Drop-in SM89 extreme-optimized FlashInfer Qwen4 GDN Chunked Prefill.
 
@@ -252,7 +253,7 @@ def sm89_fi_gdn_prefill(
         and fused_norm_done is not None
         and os.environ.get("SGLANG_QWEN4_SM89_FI_GDN_FUSED_NORM", "1") == "1"
         and nseg in (1, 2)
-        and ((nseg == 1 and T >= 2560) or (nseg == 2 and T >= 2048))
+        and ((nseg == 1 and T >= 1024) or (nseg == 2 and T >= 1024))
         and _v_blocks * Hv * nseg <= _get_sm_count(q.device)
         and not torch.cuda.is_current_stream_capturing()
         and fused_norm_z.is_cuda
@@ -284,6 +285,7 @@ def sm89_fi_gdn_prefill(
             state_v_first=True,
             inplace_update=inplace_update,
             do_l2norm=fused_l2,
+            use_sigmoid=(fused_norm_activation == "sigmoid"),
         )
         fused_norm_done[0] = True
     else:
@@ -366,13 +368,15 @@ def prewarm_sm89_fi_gdn(
                     _ab_w, _pb_w, _, _ = _get_workspace(device, torch.bfloat16, torch.float32, _Tw, hk, hv, False)
                     for _b_dt in (torch.float32, beta_dtype) if beta_dtype != torch.float32 else (torch.float32,):
                         _bw = torch.zeros((_Tw, hv), dtype=_b_dt, device=device)
-                        fused_forward_pool_gated_norm(
-                            q, k, v, _ab_w, _pb_w, _bw, _z_w, nw_w,
-                            _seg_w, pool, _sidx_w,
-                            bdv=_bdv, sb_k=_sb_k, max_grp=_max_grp,
-                            scale=128.0 ** -0.5, eps=1e-6,
-                            state_v_first=True, inplace_update=True, do_l2norm=False,
-                        )
+                        for _use_sig, _l2 in ((True, True), (True, False), (False, False)):
+                            fused_forward_pool_gated_norm(
+                                q, k, v, _ab_w, _pb_w, _bw, _z_w, nw_w,
+                                _seg_w, pool, _sidx_w,
+                                bdv=_bdv, sb_k=_sb_k, max_grp=_max_grp,
+                                scale=128.0 ** -0.5, eps=1e-6,
+                                state_v_first=True, inplace_update=True, do_l2norm=_l2,
+                                use_sigmoid=_use_sig,
+                            )
         torch.cuda.synchronize()
         logger.info("[SM89-FI-GDN] Prewarmed SM89 FlashInfer GDN kernels (V32/V64 + V24-5 Fused Gated Norm, %s state)", state_dtype)
     except Exception as e:

@@ -48,6 +48,20 @@ __device__ __forceinline__ void cp_async16_cg(void* dst, const void* src, bool p
         :: "r"(addr), "l"(src), "r"(src_bytes));
 }
 
+__device__ __forceinline__ uint64_t make_evict_first_desc() {
+    uint64_t desc;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(desc));
+    return desc;
+}
+
+__device__ __forceinline__ void cp_async16_cg_ef(void* dst, const void* src, bool pred, uint64_t desc) {
+    uint32_t addr = smem_u32(dst);
+    int src_bytes = pred ? 16 : 0;
+    asm volatile(
+        "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n"
+        :: "r"(addr), "l"(src), "r"(src_bytes), "l"(desc));
+}
+
 __device__ __forceinline__ void cp_async_commit() {
     asm volatile("cp.async.commit_group;\n" ::);
 }
@@ -2659,6 +2673,7 @@ w4a8_8w_mslab_w2_kernel(
     int a_off_c0 = swz64_b128(a_ld_row, lane >> 4);
     int a_off_c1 = swz64_b128(a_ld_row, (lane >> 4) + 2);
     int64_t eid_blk = static_cast<int64_t>(eid) * N_blocks;
+    const uint64_t ef_desc = make_evict_first_desc();
 
     for (int s_loc = 0; s_loc < n_cur; ++s_loc) {
         int nb_lo = (nb2_base + s_loc) * 2;
@@ -2667,9 +2682,16 @@ w4a8_8w_mslab_w2_kernel(
         const uint8_t* Ws_my = Ws_mma + (blk_lo + w_half * K_TILES) * 512;
 
         if (s_loc > 0) __syncthreads();
-        cp_async16_cg(smem.stage.W_mma[0] + tid * 16,        W_lo + tid * 16, true);
-        cp_async16_cg(smem.stage.W_mma[0] + 4096 + tid * 16, W_lo + K_TILES * 4096 + tid * 16, true);
+        cp_async16_cg_ef(smem.stage.W_mma[0] + tid * 16,        W_lo + tid * 16, true, ef_desc);
+        cp_async16_cg_ef(smem.stage.W_mma[0] + 4096 + tid * 16, W_lo + K_TILES * 4096 + tid * 16, true, ef_desc);
         cp_async_commit();
+        uint32_t s4_cur[4];
+        {
+            const uint8_t* ws0 = Ws_my + gid * 4;
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni)
+                s4_cur[ni] = __ldg(reinterpret_cast<const uint32_t*>(ws0 + (w_strip_in_half + ni) * 32));
+        }
         cp_async_wait_0();
         __syncthreads();
 
@@ -2683,21 +2705,25 @@ w4a8_8w_mslab_w2_kernel(
         for (int kt = 0; kt < K_TILES; ++kt) {
             int cur = kt & 1;
             int nxt = cur ^ 1;
+            uint32_t s4_nxt[4];
             if (kt + 1 < K_TILES) {
                 int64_t k_off = static_cast<int64_t>(kt + 1) * 4096 + tid * 16;
-                cp_async16_cg(smem.stage.W_mma[nxt] + tid * 16,        W_lo + k_off, true);
-                cp_async16_cg(smem.stage.W_mma[nxt] + 4096 + tid * 16, W_lo + K_TILES * 4096 + k_off, true);
+                cp_async16_cg_ef(smem.stage.W_mma[nxt] + tid * 16,        W_lo + k_off, true, ef_desc);
+                cp_async16_cg_ef(smem.stage.W_mma[nxt] + 4096 + tid * 16, W_lo + K_TILES * 4096 + k_off, true, ef_desc);
                 cp_async_commit();
+                const uint8_t* ws_nxt = Ws_my + static_cast<int64_t>(kt + 1) * 512 + gid * 4;
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni)
+                    s4_nxt[ni] = __ldg(reinterpret_cast<const uint32_t*>(ws_nxt + (w_strip_in_half + ni) * 32));
             }
 
             uint32_t b_lo[4][2];
             uint32_t w_hi_cache[4];
             uint32_t l0_cache[4], l1_cache[4];
-            const uint8_t* ws_kt = Ws_my + static_cast<int64_t>(kt) * 512 + gid * 4;
 #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
                 uint2 w64 = *reinterpret_cast<const uint2*>(smem.stage.W_mma[cur] + (wn_strip_base + ni) * 256 + lane * 8);
-                uint32_t s4 = __ldg(reinterpret_cast<const uint32_t*>(ws_kt + (w_strip_in_half + ni) * 32));
+                uint32_t s4 = s4_cur[ni];
                 uint32_t my_l0, my_l1;
                 build_lut_int((s4 >> (tid_g * 8)) & 0xFFu, my_l0, my_l1);
                 b_lo[ni][0] = unpack4_lo(w64.x, __shfl_sync(0xffffffffu, my_l0, base_lane4 + 0), __shfl_sync(0xffffffffu, my_l1, base_lane4 + 0));
@@ -2705,6 +2731,10 @@ w4a8_8w_mslab_w2_kernel(
                 w_hi_cache[ni] = w64.y;
                 l0_cache[ni] = my_l0;
                 l1_cache[ni] = my_l1;
+            }
+            if (kt + 1 < K_TILES) {
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) s4_cur[ni] = s4_nxt[ni];
             }
             const uint8_t* sA0 = smem.A_full[kt] + a_off_c0;
 #pragma unroll
@@ -2870,6 +2900,7 @@ w4a8_8w_bm128_w13_fused_quant_kernel(
         bool a_valid1 = (a_slot1 < R);
         int a_src1 = a_valid1 ? (a_slot1 / topk) : 0;
 
+        const uint64_t w13_ef_desc = make_evict_first_desc();
         float ws2_g = __ldg(Ws2 + eid * s2_stride);
         float ws2_u = (s2_stride > 1) ? __ldg(Ws2 + eid * s2_stride + 1) : ws2_g;
 

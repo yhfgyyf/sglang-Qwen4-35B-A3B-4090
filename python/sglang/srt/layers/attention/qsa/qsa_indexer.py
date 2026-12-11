@@ -41,7 +41,7 @@ _is_npu = is_npu()
 
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
-_QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
+_QSA_PREFILL_LOGITS_BUDGET_BYTES = 64 * 1024 * 1024
 
 
 def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:

@@ -1838,14 +1838,21 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 ),
                 use_qk_l2norm_in_kernel=not _prefill_qk_normalized,
                 fused_norm_z=(
-                    None if forward_metadata.has_mamba_track_mask else kwargs.get("fused_norm_z")
+                    None
+                    if (forward_metadata.has_mamba_track_mask and forward_metadata.track_ssm_h_src.numel() > 0)
+                    else kwargs.get("fused_norm_z")
                 ),
                 fused_norm_weight=(
-                    None if forward_metadata.has_mamba_track_mask else kwargs.get("fused_norm_weight")
+                    None
+                    if (forward_metadata.has_mamba_track_mask and forward_metadata.track_ssm_h_src.numel() > 0)
+                    else kwargs.get("fused_norm_weight")
                 ),
                 fused_norm_eps=kwargs.get("fused_norm_eps", 1e-6),
+                fused_norm_activation=kwargs.get("fused_norm_activation", "silu"),
                 fused_norm_done=(
-                    None if forward_metadata.has_mamba_track_mask else kwargs.get("fused_norm_done")
+                    None
+                    if (forward_metadata.has_mamba_track_mask and forward_metadata.track_ssm_h_src.numel() > 0)
+                    else kwargs.get("fused_norm_done")
                 ),
             )
 

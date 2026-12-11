@@ -344,6 +344,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
                     fused_norm_weight=kwargs.get("fused_norm_weight"),
                     fused_norm_eps=kwargs.get("fused_norm_eps", 1e-6),
                     fused_norm_done=kwargs.get("fused_norm_done"),
+                    fused_norm_activation=kwargs.get("fused_norm_activation", "silu"),
                 )
                 return _o, None, None
 

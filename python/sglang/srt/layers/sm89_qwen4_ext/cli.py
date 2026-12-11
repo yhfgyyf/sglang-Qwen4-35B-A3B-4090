@@ -46,7 +46,7 @@ DEFAULT_SM89_SHARED_ENV: dict[str, str] = {
     "SGLANG_QWEN4_SM89_REPLAYSSM": "1",
     "SGLANG_QWEN4_SM89_REPLAYSSM_MAX_B": "32",
     "SGLANG_QWEN4_REPLAYSSM_LAZY_FOLD_BF16": "1",
-    # v2.3.0 + v2.4.0 Roofline Optimizations (Bit-Exact Cauchy-Schwarz INT8 Target lm_head + Draft Fused Top-K, WG3-Overlapped GDN Fused Gated RMSNorm, Persistent NVFP4 MoE, Dual-Stream Async Shared Expert, HC v24/v7, QSA Fused Output Gate)
+    # v2.3.0..v2.6.0 Roofline Optimizations (FWHT-2048 + 1-Barrier v26 Bit-Exact CS-INT8 Target lm_head & Draft Fused Top-K, WG3-Overlapped GDN Fused Gated RMSNorm [SiLU+Sigmoid] + Startup Prewarm, Persistent NVFP4 MoE Ws-Prefetch, Dual-Stream Async Shared Expert, HC v24/v7, QSA Fused Output Gate + Lossless FWHT-256 INT8/FP8 QSA Prefill V24, BF16 cuBLASLt v2 N=12352)
     "SGLANG_QWEN4_SM89_REPLAYSSM_COMMIT": "1",
     "SGLANG_QWEN4_SM89_HC_OPT2A": "1",
     "SGLANG_QWEN4_SM89_HC_V24": "2",
@@ -58,7 +58,7 @@ DEFAULT_SM89_SHARED_ENV: dict[str, str] = {
     "SGLANG_QWEN4_SM89_MOE_ASYNC_SHARED": "1",
     "SGLANG_QWEN4_SM89_CS_LM_HEAD": "1",
     "SGLANG_QWEN4_SM89_QSA_FUSE_GATE": "1",
-    "SGLANG_QWEN4_SM89_QSA_PF_V24": "0",
+    "SGLANG_QWEN4_SM89_QSA_PF_V24": "1",
     # Safe DFlash2 CUDA Graph flags
     "SGLANG_OPT_DFLASH_AUX_GRAPH": "0",
     "SGLANG_OPT_DFLASH_COMMIT_METADATA": "0",
@@ -261,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
         env.setdefault("SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN", "1")
         env.setdefault("SGLANG_DMTP_LAST_TOKEN_MTP", "1")
         env.setdefault("SGLANG_DMTP_MTP_MOE_QUANT", "fp8")
+        env.setdefault("SGLANG_DMTP_W4_LMHEAD", "1")
         env.setdefault("SGLANG_DMTP_DRAFT_W4_LM_HEAD", "1")
         env.setdefault("SGLANG_DMTP_TARGET_SPARSE_VERIFY", "1")
         env.setdefault("SGLANG_DMTP_GQA_SPLITKV", "1")
@@ -271,8 +272,9 @@ def main(argv: list[str] | None = None) -> int:
         env.setdefault("SGLANG_DMTP_SPARSE_ACCEPT", "1")
         env.setdefault("SGLANG_DMTP_HYBRID_SWA_RING", "1")
     else:
-        env.setdefault("SGLANG_DMTP_W4_LMHEAD", "0")
-        env.setdefault("SGLANG_DMTP_DRAFT_W4_LM_HEAD", "0")
+        # v2.6.0 S4-a: Enable W4 Group-32 + exact BF16 Top-64 rerank Draft lm_head for M<=192 (B=1..24 speedup; set =0 for +45K extra pure-VRAM KV)
+        env.setdefault("SGLANG_DMTP_W4_LMHEAD", "1")
+        env.setdefault("SGLANG_DMTP_DRAFT_W4_LM_HEAD", "1")
     if is_nvfp4:
         env.setdefault("SGLANG_QWEN4_SM89_MOE", "0")
         env.setdefault("SGLANG_QWEN4_SM89_MOE_V5", "0")

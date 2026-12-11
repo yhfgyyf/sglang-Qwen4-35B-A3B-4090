@@ -303,9 +303,20 @@ def prepare_sm89_int8_cs_lm_head(lm_head: nn.Module) -> bool:
     w_i8 = torch.empty((n_rows, k_cols), device=dev, dtype=torch.int8)
     w_meta = torch.empty((n_rows, 4), device=dev, dtype=torch.float32)
     chunk_rows = 16384
+    use_fwht = (k_cols == 2048)
     for start in range(0, n_rows, chunk_rows):
         end = min(n_rows, start + chunk_rows)
         wf = w.data[start:end].float()
+        if use_fwht:
+            y = wf
+            h = 1
+            while h < 2048:
+                y = y.view(-1, 2048 // (2 * h), 2, h)
+                a = y[:, :, 0, :]
+                b = y[:, :, 1, :]
+                y = torch.cat([a + b, a - b], dim=2).view(-1, 2048)
+                h *= 2
+            wf = y * (1.0 / (2048.0 ** 0.5))
         sw = (wf.abs().amax(dim=1) / 127.0).clamp(min=1e-12)
         qi = (wf / sw[:, None]).round().clamp(-127, 127).to(torch.int8)
         wh = qi.float() * sw[:, None]
@@ -313,10 +324,11 @@ def prepare_sm89_int8_cs_lm_head(lm_head: nn.Module) -> bool:
         w_meta[start:end, 0] = sw
         w_meta[start:end, 1] = (wf - wh).norm(dim=1)
         w_meta[start:end, 2] = wh.norm(dim=1)
-        w_meta[start:end, 3] = 0.0
+        w_meta[start:end, 3] = 1.0 if use_fwht else 0.0
 
     lm_head._sm89_cs_i8_w = w_i8.contiguous()
     lm_head._sm89_cs_meta = w_meta.contiguous()
+    lm_head._sm89_cs_fwht = use_fwht
     logger.info(
         "[SM89-V24-1] Prepared shared Per-Channel INT8 + Cauchy-Schwarz lm_head "
         "(shape=%s, %.1f MB INT8 + %.1f MB CS meta; Target 100%% Bit-Exact, Draft Fused Top-K).",
@@ -346,8 +358,9 @@ def sm89_int8_cs_exact_argmax(
         w_i8 = w_i8[:num_org]
         w_meta = w_meta[:num_org]
         w_bf16 = w_bf16[:num_org]
+    use_fwht = bool(getattr(lm_head, "_sm89_cs_fwht", False))
     return get_fast_logits_ext().int8_cs_exact_argmax(
-        hs, w_i8, w_meta, w_bf16, float(softcap or 0.0)
+        hs, w_i8, w_meta, w_bf16, float(softcap or 0.0), use_fwht
     )
 
 
@@ -368,7 +381,8 @@ def sm89_int8_lmhead_fused_topk(
     if num_org is not None and num_org < w_i8.shape[0]:
         w_i8 = w_i8[:num_org]
         w_meta = w_meta[:num_org]
-    return get_fast_logits_ext().int8_fused_topk(hs, w_i8, w_meta, int(k))
+    use_fwht = bool(getattr(lm_head, "_sm89_cs_fwht", False))
+    return get_fast_logits_ext().int8_fused_topk(hs, w_i8, w_meta, int(k), use_fwht)
 
 
 # ============================================================================

@@ -332,7 +332,7 @@ def candidate_topk(
         and hidden.is_cuda
         and hidden.dim() == 2
         and 1 <= k <= 32
-        and 0 < hidden.shape[0] <= 256
+        and 0 < hidden.shape[0] <= 192
     ):
         from sglang.srt.layers.sm89_qwen4_p5_helpers import sm89_w4_lmhead_rerank_topk
         vals, ids = sm89_w4_lmhead_rerank_topk(hidden, lm_head, k, num_org=num_org)

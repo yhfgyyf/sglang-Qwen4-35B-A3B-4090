@@ -2126,7 +2126,20 @@ class DFlashWorkerV2(BaseSpecWorker):
         if hidden_states.numel() == 0:
             return torch.empty((0,), dtype=torch.long, device=hidden_states.device)
 
-        # SM89-V24-1: Zero-spill fused INT8 lm_head ArgMax (no [M, V] logits write)
+        # SM89-V26-S4a: W4 Group-32 screen + Exact BF16 Top-64 rerank for Draft M<=192 (B=1..24: -214us @ B=1, -177..260us @ B=10, 0 extra VRAM!)
+        if (
+            getattr(lm_head, "_sm89_w4_w", None) is not None
+            and getattr(lm_head, "tp_size", 1) == 1
+            and hidden_states.is_cuda
+            and hidden_states.dim() == 2
+            and 0 < hidden_states.shape[0] <= 192
+        ):
+            from sglang.srt.layers.sm89_qwen4_p5_helpers import sm89_w4_lmhead_rerank_topk
+            num_org = int(getattr(lm_head, "org_vocab_size", 0)) or None
+            _, ids = sm89_w4_lmhead_rerank_topk(hidden_states, lm_head, 1, num_org=num_org)
+            return ids.squeeze(-1).to(torch.long)
+
+        # SM89-V24-1: Zero-spill fused INT8 lm_head ArgMax (no [M, V] logits write; B=32 M=224 -> 1bar_v26_topk!)
         if getattr(lm_head, "_sm89_cs_i8_w", None) is not None and getattr(lm_head, "tp_size", 1) == 1:
             from sglang.srt.layers.sm89_qwen4_p5_helpers import sm89_int8_lmhead_fused_topk
             num_org = int(getattr(lm_head, "org_vocab_size", 0)) or None
